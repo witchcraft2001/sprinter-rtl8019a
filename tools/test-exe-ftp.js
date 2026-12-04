@@ -160,6 +160,62 @@ const MODLAND_GREETING = [
   checkCleanupClaimedPage(r);
 }
 
+{ // Drop one RM2 data frame after 200 KiB. The same data must be resent.
+  const file = payload(256 * 1024 + 17);
+  let dropped = false;
+  const ftp = {
+    dropUpload(offset) {
+      if (offset < 200 * 1024 || dropped) return false;
+      dropped = true;
+      return true;
+    },
+  };
+  const r = run('192.168.7.1 PUT LARGE.BIN', {
+    environment: { ...NET_ENV }, files: { 'LARGE.BIN': file },
+    stepLimit: 900_000_000,
+    responders: { arp: arpToServer, ftp },
+  });
+  assert.ok(dropped);
+  assert.strictEqual(r.exitCode, 0);
+  assert.match(r.output, /RESULT OK/);
+  assert.ok(ftp.uploads?.['LARGE.BIN']?.equals(file), 'large upload must be byte-identical');
+  checkCleanupClaimedPage(r);
+}
+
+{ // The peer never receives a segment, even after retransmissions.
+  let attempts = 0;
+  const ftp = {
+    dropUpload(offset) {
+      if (offset < 536) return false;
+      attempts++;
+      return true;
+    },
+  };
+  const r = run('192.168.7.1 PUT LOST.BIN', {
+    environment: { ...NET_ENV }, files: { 'LOST.BIN': payload(4096) },
+    stepLimit: 900_000_000,
+    responders: { arp: arpToServer, ftp },
+  });
+  assert.ok(attempts > 1, 'must retry the missing segment');
+  assert.notStrictEqual(r.exitCode, 0);
+  assert.match(r.output, /RESULT FAIL/);
+  assert.doesNotMatch(r.output, /RESULT OK|bytes sent\./);
+  checkCleanupClaimedPage(r);
+}
+
+for (const uploadReply of ['426 Connection closed; transfer aborted.', '']) {
+  const ftp = { uploadReply };
+  const r = run('192.168.7.1 PUT NOOK.BIN', {
+    environment: { ...NET_ENV }, files: { 'NOOK.BIN': payload(4096) },
+    stepLimit: 900_000_000,
+    responders: { arp: arpToServer, ftp },
+  });
+  assert.notStrictEqual(r.exitCode, 0, 'STOR needs a positive completion reply');
+  assert.match(r.output, /RESULT FAIL/);
+  assert.doesNotMatch(r.output, /RESULT OK|bytes sent\./);
+  checkCleanupClaimedPage(r);
+}
+
 { // A non-default control port must be carried through to the SYN.
   const file = payload(512);
   const r = run('192.168.7.1:2121 P.BIN -y', {

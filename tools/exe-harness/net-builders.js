@@ -718,12 +718,16 @@ function respondFtp(frame, card, ftp) {
     // it. Duplicate TCP segments are ACKed again without duplicating data.
     if (ftp._storIssued) {
       if (seg.payload.length && seg.seq === session.clientNext) {
+        const offset = session.uploadBytes ?? 0;
+        if (ftp.dropUpload?.(offset)) return;
         session.uploadChunks = session.uploadChunks || [];
         session.uploadChunks.push(Buffer.from(seg.payload));
+        session.uploadBytes = offset + seg.payload.length;
         session.clientNext = (session.clientNext + seg.payload.length) >>> 0;
       }
+      const acceptedFin = (seg.flags & TF_FIN) && seg.seq === session.clientNext;
       if (seg.payload.length || (seg.flags & TF_FIN)) {
-        if ((seg.flags & TF_FIN) && seg.seq === session.clientNext) {
+        if (acceptedFin) {
           session.clientNext = (session.clientNext + 1) >>> 0;
           ftp.uploads = ftp.uploads || {};
           ftp.uploads[ftp._storName] = Buffer.concat(session.uploadChunks || []);
@@ -734,10 +738,11 @@ function respondFtp(frame, card, ftp) {
         card.generated.push(ack);
         card.schedule(ftp.dataAckDelayMs ?? 1, ack);
       }
-      if ((seg.flags & TF_FIN) && !ftp._sent226) {
+      if (acceptedFin && !ftp._sent226) {
         ftp._sent226 = true;
         const ctrl = Object.values(ftp._sessions).find((s) => s.control);
-        if (ctrl) ftpReply(ctrl, card, ftp, '226 Transfer complete.');
+        const finalReply = ftp.uploadReply ?? '226 Transfer complete.';
+        if (ctrl && finalReply) ftpReply(ctrl, card, ftp, finalReply);
       }
       return;
     }

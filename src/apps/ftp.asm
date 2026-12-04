@@ -33,6 +33,7 @@ EXE_VERSION		EQU 1
 	DEFINE USE_CMDL
 	DEFINE USE_RESOLVE
 	DEFINE USE_TCP
+	DEFINE USE_TCP_RELIABLE_SEND
 	DEFINE USE_FILE
 	DEFINE USE_UTIL_PRINT_DEC_32
 	DEFINE USE_UTIL_TPUT
@@ -803,16 +804,17 @@ START
 	; open violates the ISA discipline.
 	CALL	@ISA.ISA_CLOSE
 	CALL	PRINT_PROGRESS		; final "X / Y" (X ends = Y)
-	LD	A,(OUT_FH)
-	LD	C,DSS_CLOSE_FILE
-	RST	DSS
-	LD	A,NO_HANDLE
-	LD	(OUT_FH),A
+	CALL	CLOSE_LOCAL_FILE
 	CALL	@ISA.ISA_OPEN		; TCP.CLOSE below needs the chip
 .NOC
 
-	; Close data TCP cleanly.
+	; Close data TCP. A PUT also needs the server's transfer result.
 	CALL	@TCP.CLOSE
+	JR	NC,.DATA_CLOSED
+	LD	A,(PUT_MODE)
+	OR	A
+	JP	NZ,DATA_RX_FAIL
+.DATA_CLOSED
 
 	; Terminate the "X / Y" progress line (it ends with CR
 	; only) so the server's "226 Transfer complete" banner
@@ -826,23 +828,46 @@ START
 	LD	HL,CTRL_BACKUP
 	CALL	@TCP.RESTORE_CTX
 
-	; The "226 Transfer complete" reply may have arrived on the
-	; control session while we were still polling the data
-	; session, in which case our IS_TCP_FROM_PEER filter
-	; dropped it and the server is now waiting for an exponential-
-	; backoff retransmit.  Send a duplicate ACK to provoke a
-	; fast retransmit, and cap the read at 3 s -- 226 is
-	; informational; if it never arrives we still print the
-	; transfer summary and QUIT cleanly.
+	; The control reply may have arrived while the data connection
+	; was active. Prompt for its retransmission with our current ACK.
 	CALL	@TCP.SEND_DUP_ACK
+	LD	A,(PUT_MODE)
+	OR	A
+	JR	NZ,.READ_TRANSFER_REPLY
 	LD	HL,3000
 	LD	(@TCP.RECV_TIMEOUT),HL
-
-	; Read 226 (Transfer complete).
+.READ_TRANSFER_REPLY
 	CALL	READ_REPLY
-	JR	C,.NO226
+	JR	NC,.TRANSFER_REPLY
+	LD	A,(PUT_MODE)
+	OR	A
+	JP	NZ,REPLY_FAIL
+	JR	.TRANSFER_VERIFIED
+.TRANSFER_REPLY
 	CALL	PRINT_REPLY
-.NO226
+	LD	A,(PUT_MODE)
+	OR	A
+	JR	Z,.TRANSFER_VERIFIED
+	LD	HL,REPLY_CODE
+	LD	A,(HL)
+	CP	'2'
+	JP	NZ,REPLY_BAD
+	INC	HL
+	LD	A,(HL)
+	INC	HL
+	CP	'2'
+	JR	NZ,.CHECK_250
+	LD	A,(HL)
+	CP	'6'
+	JP	NZ,REPLY_BAD
+	JR	.TRANSFER_VERIFIED
+.CHECK_250
+	CP	'5'
+	JP	NZ,REPLY_BAD
+	LD	A,(HL)
+	CP	'0'
+	JP	NZ,REPLY_BAD
+.TRANSFER_VERIFIED
 
 	; In GET / PUT print byte counter + KB/s.  In LIST skip
 	; it -- the listing was already streamed to the console.
@@ -886,14 +911,9 @@ START
 
 
 ; --------------------------------------------------------------------
-; PUT (STOR) data loop.  Fill FTP_DATA_BUF with one big DSS read
-; (8 KB serves ~15 MSS-sized segments -- reading the file per
-; segment made DSS call overhead dominate upload throughput), then
-; ship it as MSS-sized slices via TCP.SEND.  Each TCP.SEND posts
-; one PSH+ACK segment and returns immediately; after every slice we
-; give the chip a chance to drain a peer ACK so SND_UNA doesn't fall
-; arbitrarily far behind SND_NXT.  EOF (DSS_READ -> 0 bytes) jumps
-; back to .DATA_TRANSFER_DONE for the unified close-out / 226 read.
+; PUT (STOR) reads one file block at a time. TCP.SEND waits for
+; each slice's cumulative ACK and resends it at the same sequence
+; number if necessary. Count the slice after it is acknowledged.
 ; --------------------------------------------------------------------
 .PUT_DATA_LOOP
 	; Fill FTP_DATA_BUF (ISA closed for the DSS call).
@@ -958,18 +978,9 @@ START
 	; 50 Hz IRQ through -- it would otherwise stay masked for a
 	; whole 8 KB block) and poll Esc/Ctrl+C, without any delay.
 	; RECV no longer key-polls in drain mode (timeout consumed
-	; before the tick), so this is the upload's only cancel path.
+	; before the tick), so also check for cancellation between slices.
 	CALL	BREATHE_AND_CHECK_KEY
 	JP	C,USER_ABORT
-	; Non-blocking ACK drain (keeps SND_UNA moving).  With the
-	; reordered RECV tick this costs only the ACK parse itself.
-	CALL	@RTL.RING_HAS_PACKET
-	JR	Z,.PUT_NO_ACK
-	LD	HL,1
-	LD	(@TCP.RECV_TIMEOUT),HL
-	CALL	@TCP.RECV
-	; CF=1 here means timeout (ok) or peer closed (caught later).
-.PUT_NO_ACK
 	JP	.PUT_SLICE_LOOP
 
 
@@ -1841,11 +1852,7 @@ USER_ABORT
 	CALL	PRINT_PROGRESS		; final count = what is on disk now
 .CLOSE_FH
 	CALL	@ISA.ISA_CLOSE
-	LD	A,(OUT_FH)
-	LD	C,DSS_CLOSE_FILE
-	RST	DSS
-	LD	A,NO_HANDLE
-	LD	(OUT_FH),A
+	CALL	CLOSE_LOCAL_FILE
 .NOFH
 	CALL	@ISA.ISA_CLOSE
 	PRINT LINE_END			; close the "X / Y" progress line
@@ -1900,6 +1907,7 @@ REPLY_FAIL
 	CALL	CHECK_USER_CANCEL	; Esc/Ctrl+C exits quietly
 	CALL	@RTL.SNAPSHOT_REGS
 	CALL	@ISA.ISA_CLOSE
+	CALL	CLOSE_LOCAL_FILE
 	PRINT LINE_END
 	PRINTLN MSG_E_RECV
 	CALL	PRINT_REG_DUMP
@@ -1908,6 +1916,7 @@ REPLY_FAIL
 
 REPLY_BAD
 	CALL	@ISA.ISA_CLOSE
+	CALL	CLOSE_LOCAL_FILE
 	PRINT LINE_END
 	PRINTLN MSG_E_BAD_REPLY
 	CALL	@ISA.ISA_OPEN
@@ -1920,6 +1929,7 @@ TCP_FAIL
 	CALL	CHECK_USER_CANCEL	; Esc/Ctrl+C exits quietly
 	CALL	@RTL.SNAPSHOT_REGS
 	CALL	@ISA.ISA_CLOSE
+	CALL	CLOSE_LOCAL_FILE
 	PRINT LINE_END
 	PRINTLN MSG_E_TCP_SEND
 	CALL	PRINT_REG_DUMP
@@ -1938,6 +1948,7 @@ PASV_FAIL
 DATA_OPEN_FAIL
 	CALL	CHECK_USER_CANCEL	; Esc/Ctrl+C exits quietly
 	CALL	@ISA.ISA_CLOSE
+	CALL	CLOSE_LOCAL_FILE
 	PRINT LINE_END
 	PRINTLN MSG_E_DATA_OPEN
 	LD	B,EX_NET_ERR
@@ -1950,8 +1961,16 @@ DATA_RX_FAIL
 	; wedged RX ring from a peer that simply went silent.
 	CALL	@RTL.SNAPSHOT_REGS
 	CALL	@ISA.ISA_CLOSE
+	CALL	CLOSE_LOCAL_FILE
 	PRINT LINE_END
-	PRINT MSG_E_DATA_RX
+	LD	HL,MSG_E_DATA_RX
+	LD	A,(PUT_MODE)
+	OR	A
+	JR	Z,.PRINT_ERROR
+	LD	HL,MSG_E_DATA_TX
+.PRINT_ERROR
+	LD	C,DSS_PCHARS
+	RST	DSS
 	; code = TCP layer verdict (02 = timeout, 03 = RST, ...),
 	; ovw = RX-ring overflows this run (data was discarded).
 	PRINT MSG_CODE
@@ -1981,14 +2000,21 @@ FILE_FAIL
 .REAL_ERR
 	PRINT LINE_END
 	PRINTLN MSG_E_FILE
-	LD	A,(OUT_FH)
-	CP	NO_HANDLE
-	JR	Z,.NF
-	LD	C,DSS_CLOSE_FILE
-	RST	DSS
-.NF
+	CALL	CLOSE_LOCAL_FILE
 	LD	B,EX_FILE_ERR
 	JP	@UTIL.EXIT_FAIL
+
+; DSS file close requires the ISA window to be closed.
+CLOSE_LOCAL_FILE
+	LD	A,(OUT_FH)
+	CP	NO_HANDLE
+	RET	Z
+	LD	A,(OUT_FH)
+	LD	C,DSS_CLOSE_FILE
+	RST	DSS
+	LD	A,NO_HANDLE
+	LD	(OUT_FH),A
+	RET
 
 FAIL_NIC
 	CALL	@RTL.SNAPSHOT_REGS
@@ -2297,6 +2323,7 @@ MSG_BYTES	DB " bytes received.",0
 MSG_BYTES_SENT	DB " bytes sent.",0
 MSG_E_DATA_OPEN	DB "[E] data connection failed.",0
 MSG_E_DATA_RX	DB "[E] data recv failed",0
+MSG_E_DATA_TX	DB "[E] data send failed",0
 MSG_CODE	DB ", code 0x",0
 MSG_OVW		DB " ovw 0x",0
 MSG_TXF		DB " tx 0x",0
