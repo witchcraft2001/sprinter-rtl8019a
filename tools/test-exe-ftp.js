@@ -19,6 +19,7 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('fs');
 const path = require('path');
 const { runExe } = require('./exe-harness/harness.js');
 const { parseTcpSegment } = require('./exe-harness/net-builders.js');
@@ -29,6 +30,40 @@ const exe = (name) => path.join(root, 'build', `${name}.EXE`);
 const run = (args, scenario = {}) => runExe(exe('FTP'), args, scenario);
 
 const NET_ENV = { NET_IP: '192.168.7.2', NET_MAC: '02:80:19:11:22:33' };
+
+// Address of the one listing line that matches `pattern` in build/FTP.lst.
+const lstAddress = (pattern) => {
+  const lines = fs.readFileSync(path.join(root, 'build', 'FTP.lst'), 'latin1').split('\n')
+    .filter((line) => pattern.test(line));
+  assert.strictEqual(lines.length, 1, `${pattern} must match one FTP.lst line`);
+  return parseInt(lines[0].match(/^\s*\d+\+*\s+([0-9A-F]{4})/)[1], 16);
+};
+// TCP.RX_SPLIT_DEST's in-order hit: the payload goes straight to the file buffer.
+const DIRECT_HIT = lstAddress(/\tLD\t\(RECV\.DIRECT\),HL/);
+
+// Pure ACKs (no data, no SYN/FIN/RST) the client sent on the data
+// connection that repeat the previous ACK number.
+const dataDupAcks = (r, port = 55797) => {
+  let last = null, dups = 0;
+  for (const hex of r.transmittedFrames) {
+    const seg = parseTcpSegment(Buffer.from(hex.replace(/ /g, ''), 'hex'));
+    if (!seg || seg.dstPort !== port || seg.payload.length || (seg.flags & 0x07)) continue;
+    if (seg.ack === last) dups++;
+    last = seg.ack;
+  }
+  return dups;
+};
+// Every DSS WRITE but the last starts and ends on a 512-byte file sector.
+const assertWholeSectorWrites = (r, what) => {
+  const writes = r.dssEvents.filter((e) => e.startsWith('WRITE ')).map((e) => {
+    const m = e.match(/ (\d+) @(\d+)$/);
+    return { len: +m[1], at: +m[2] };
+  });
+  assert.ok(writes.length, `${what}: no file writes`);
+  writes.slice(0, -1).forEach((w, i) => assert.strictEqual((w.at + w.len) % 512, 0,
+    `${what}: write ${i} (${w.len} bytes at ${w.at}) does not end on a sector`));
+  return writes;
+};
 const arpToServer = { mac: [2, 0, 0, 0, 0, 1] };
 
 // Deterministic printable payload: the harness carries FTP bodies as
@@ -117,6 +152,83 @@ const MODLAND_GREETING = [
   checkCleanupClaimedPage(r);
 }
 
+{ // Download against a peer that answers a duplicate ACK with an immediate
+  // retransmission (macOS/BSD early retransmit), frames padded like the
+  // wire pads them.  The client used to send a duplicate ACK before every
+  // disk flush, and each one cost a resent segment; now it ACKs only what
+  // RECV still owes.  In-order segments go straight into the file buffer,
+  // and mid-transfer flushes write whole 512-byte sectors only.
+  const file = payload(389579);
+  const ftp = { file, dupAckRetransmit: 1, padFrames: true };
+  let direct = 0;
+  const r = run('192.168.7.1 IM2.TXT -y', {
+    environment: { ...NET_ENV }, diskWriteMs: 30, stepLimit: 900_000_000, traceDss: true,
+    responders: { arp: arpToServer, ftp },
+    cpuProbes: { [DIRECT_HIT]: () => { direct++; } },
+  });
+  assert.strictEqual(r.exitCode, 0, r.output);
+  const data = r.files['C:\\NET\\IM2.TXT'] || r.files['C:\\IM2.TXT'];
+  assert.ok(Buffer.from(data.data || data).equals(file), 'download must be byte-identical');
+  assert.strictEqual(dataDupAcks(r), 0, 'a clean download must send no duplicate ACK');
+  const dataSession = Object.values(ftp._sessions).find((v) => !v.control);
+  assert.strictEqual(dataSession.retransmits ?? 0, 0, 'no segment may need a retransmission');
+  assert.ok(direct >= Math.floor(file.length / 1460) - 6, `only ${direct} segments were received directly`);
+  assertWholeSectorWrites(r, 'download');
+  assert.deepStrictEqual(r.badTxChecksums, []);
+  checkCleanupClaimedPage(r);
+}
+
+// Direct receive must give way to the classic path for every segment it
+// cannot place: TCP options, a retransmission overlapping old data,
+// out-of-order arrival, FIN riding on data, short padded frames, and a
+// disk slow enough (400 ms) to overflow the NIC ring.
+for (const [name, n, extra, diskWriteMs] of [
+  ['timestamp options', 100000, { dataOptions: [1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2], mss: 1448 }, 30],
+  ['overlapping retransmission', 100000, { overlapAt: 40000 }, 30],
+  ['out-of-order flight', 100000, { oooOrder: [1, 2, 0], oooAfterOffset: 30000 }, 30],
+  ['FIN with the last data', 100003, { finWithData: true }, 30],
+  ['3-byte padded tail', 1460 * 7 + 3, { padFrames: true }, 0],
+  ['1-byte file, FIN with data', 1, { padFrames: true, finWithData: true }, 0],
+  ['400 ms disk', 200000, {}, 400],
+]) {
+  const file = payload(n);
+  const ftp = { file, ...extra };
+  let direct = 0;
+  const r = run('192.168.7.1 EDGE.BIN -y', {
+    environment: { ...NET_ENV }, diskWriteMs, stepLimit: 900_000_000, traceDss: true,
+    responders: { arp: arpToServer, ftp },
+    cpuProbes: { [DIRECT_HIT]: () => { direct++; } },
+  });
+  assert.strictEqual(r.exitCode, 0, `${name}: ${r.output}`);
+  assert.match(r.output, /226 Transfer complete\./);
+  const data = r.files['C:\\NET\\EDGE.BIN'] || r.files['C:\\EDGE.BIN'];
+  assert.ok(Buffer.from(data.data || data).equals(file), `${name}: download must be byte-identical`);
+  if (extra.dataOptions) assert.strictEqual(direct, 0, `${name}: segments with options take the classic path`);
+  else assert.ok(direct > 0 || n < 1460, `${name}: no segment was received directly`);
+  assertWholeSectorWrites(r, name);
+  checkCleanupClaimedPage(r);
+}
+
+{ // -r from offsets that are and are not sector-aligned: the first write
+  // completes the partial sector the file ends in, later ones are whole.
+  for (const have of [1001, 512]) {
+    const file = payload(150001);
+    const ftp = { file };
+    const r = run('192.168.7.1 PART.BIN -r', {
+      environment: { ...NET_ENV }, diskWriteMs: 30, stepLimit: 900_000_000, traceDss: true,
+      files: { 'C:\\NET\\PART.BIN': file.subarray(0, have) },
+      responders: { arp: arpToServer, ftp },
+    });
+    assert.strictEqual(r.exitCode, 0, r.output);
+    assert.ok(ftp.commands.includes(`REST ${have}`), 'resume must send REST');
+    const data = r.files['C:\\NET\\PART.BIN'];
+    assert.ok(Buffer.from(data.data || data).equals(file), `-r from ${have}: file must be complete`);
+    const writes = assertWholeSectorWrites(r, `-r from ${have}`);
+    assert.strictEqual(writes[0].at, have);
+    checkCleanupClaimedPage(r);
+  }
+}
+
 { // "226" while the download is still running: the server has written the
   // whole file into its socket buffer and closed, so the reply arrives with
   // the first data.  It must be ACKed during the data phase -- with a slow
@@ -202,6 +314,28 @@ const MODLAND_GREETING = [
   assert.strictEqual(r.exitCode, 0);
   assert.match(r.output, /RESULT OK/);
   assert.ok(ftp.uploads?.['LARGE.BIN']?.equals(file), 'large upload must be byte-identical');
+  assert.deepStrictEqual(r.badTxChecksums, [], 'resent segments must carry valid checksums');
+  checkCleanupClaimedPage(r);
+}
+
+// The upload's TCP checksum is summed while the payload is written to the
+// card; 1..5-byte segments are summed in software.  The model server takes
+// any bytes, so the checksums are verified on the wire: every length class,
+// odd tails, the 5/6-byte split and a file past the 64 KB wrap of the
+// 16-bit stream offsets.
+// The last file alternates 0x01/0xC1: every full segment of it ends the
+// summing loop with a carry out of the high byte at the final fold, which
+// printable test data never produces.
+for (const n of [0, 3, 5, 6, 7, 1461, 5003, 300001, -4380]) {
+  const file = n >= 0 ? payload(n) : Buffer.from(Array.from({ length: -n }, (_, i) => (i & 1 ? 0xc1 : 0x01)));
+  const ftp = {};
+  const r = run('192.168.7.1 PUT SUM.BIN', {
+    environment: { ...NET_ENV }, files: { 'SUM.BIN': file }, stepLimit: 900_000_000,
+    responders: { arp: arpToServer, ftp },
+  });
+  assert.strictEqual(r.exitCode, 0, `PUT ${file.length}: ${r.output}`);
+  assert.ok(ftp.uploads?.['SUM.BIN']?.equals(file), `PUT ${file.length} bytes must be byte-identical`);
+  assert.deepStrictEqual(r.badTxChecksums, [], `PUT ${file.length} bytes: bad checksums on the wire`);
   checkCleanupClaimedPage(r);
 }
 

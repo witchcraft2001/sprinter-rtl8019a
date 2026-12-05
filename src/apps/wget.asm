@@ -35,6 +35,8 @@ EXE_VERSION		EQU 1
 	DEFINE USE_CMDL
 	DEFINE USE_RESOLVE
 	DEFINE USE_TCP
+	DEFINE USE_TCP_ACK_OWED		; ACK_OWED before a disk flush
+	DEFINE USE_TCP_RX_DIRECT	; body straight into WGET_FILE_BUF
 	DEFINE USE_FILE
 	DEFINE USE_UTIL_PRINT_DEC_32
 	DEFINE USE_UTIL_TPUT
@@ -301,6 +303,8 @@ START
 
 	; Receive loop.
 .RXLP
+	CALL	RX_PREPARE
+	JP	C,FILE_FAIL
 	CALL	@TCP.RECV
 	JR	NC,.HAVE_DATA
 	; CF=1: peer FIN or error.
@@ -324,6 +328,9 @@ START
 	JR	Z,.HOP_RX_DONE
 	JR	.RXLP
 .HOP_RX_DONE
+	; CLOSE's FIN wait must not write into the file buffer.
+	LD	HL,0
+	LD	(@TCP.RX_DIRECT_ROOM),HL
 	; TCP closes either way -- next hop opens a fresh session.
 	CALL	@TCP.CLOSE
 
@@ -843,6 +850,17 @@ APPEND_TO_BUF
 	LD	A,B
 	OR	C
 	RET	Z
+	; Direct receive (RX_PREPARE) already put the bytes at the end of
+	; the buffer: only the counters move.
+	PUSH	HL
+	LD	HL,(WGET_BUF_LEN)
+	LD	DE,WGET_FILE_BUF
+	ADD	HL,DE
+	POP	DE
+	OR	A
+	SBC	HL,DE
+	EX	DE,HL			; HL = source again
+	JR	Z,.COUNT
 	; Would (buf_len + chunk_len) exceed buf_size?
 	PUSH	HL
 	PUSH	BC
@@ -852,17 +870,7 @@ APPEND_TO_BUF
 	OR	A
 	SBC	HL,DE			; CF=1 if (buf_len + count) < size
 	JR	C,.FITS
-	; Doesn't fit: flush first.  Ack everything received
-	; BEFORE the long write pause: with no unacked data
-	; outstanding the server has nothing to retransmit while
-	; we are away, and whatever it sends meanwhile fits the
-	; advertised window (21 of 26 ring pages).  Without this
-	; the delayed-ACK debt crossed the server's RTO during
-	; the pause -- cwnd collapse + retransmit storms cut
-	; throughput to ~25 KB/s.  Best-effort: a TX error here
-	; surfaces on the next real send.
-	CALL	@TCP.SEND_DUP_ACK	; ISA window is open here
-	CALL	FLUSH_BUF
+	CALL	FLUSH_PAUSE
 	JR	C,.FAIL
 .FITS
 	POP	BC
@@ -877,6 +885,7 @@ APPEND_TO_BUF
 	PUSH	BC			; save count for body counter
 	LDIR
 	POP	BC
+.COUNT
 	; buf_len += count
 	LD	HL,(WGET_BUF_LEN)
 	ADD	HL,BC
@@ -971,31 +980,111 @@ PROGRESS_TICK
 
 
 ; ------------------------------------------------------
-; FLUSH_BUF: write the accumulated buffer to OUT_FH and
-; reset the fill counter.  No-op when the buffer is empty.
-;   Out: CF=0 ok; CF=1 DSS_WRITE error.
+; RX_PREPARE: before each RECV, once the headers are behind us and the
+; body is being kept, make room for one full segment (flushing if
+; needed) and let RECV place an in-order payload straight at the end of
+; WGET_FILE_BUF (TCP.RX_DIRECT_PTR/ROOM) instead of copying it out of
+; RX_BUF.  Headers, redirect and error bodies keep the classic path.
+;   In:  ISA window open.  Out: CF=1 DSS_WRITE error.
 ; ------------------------------------------------------
+RX_PREPARE
+	LD	HL,0
+	LD	(@TCP.RX_DIRECT_ROOM),HL
+	LD	A,(HSTATE)
+	XOR	4			; CF=0 on every early return
+	RET	NZ
+	LD	A,(HTTP_ABORT)
+	LD	B,A
+	LD	A,(HTTP_REDIRECT)
+	OR	B
+	RET	NZ
+	LD	HL,(WGET_BUF_LEN)
+	LD	DE,WGET_FILE_BUF_SIZE - @TCP.RX_MSS + 1
+	OR	A
+	SBC	HL,DE
+	JR	C,.ROOM_OK		; at least one full segment still fits
+	CALL	FLUSH_PAUSE
+	RET	C
+.ROOM_OK
+	LD	HL,(WGET_BUF_LEN)
+	LD	DE,WGET_FILE_BUF
+	ADD	HL,DE
+	LD	(@TCP.RX_DIRECT_PTR),HL
+	EX	DE,HL
+	LD	HL,WGET_FILE_BUF + WGET_FILE_BUF_SIZE
+	OR	A
+	SBC	HL,DE
+	LD	(@TCP.RX_DIRECT_ROOM),HL
+	RET
+
+
+; ------------------------------------------------------
+; FLUSH_PAUSE: mid-transfer flush.  Acknowledge what RECV still holds
+; back BEFORE the long write pause: with nothing unacknowledged the
+; server has nothing to retransmit while we are away, and what it sends
+; meanwhile fits the advertised window (21 of 26 ring pages).  Without
+; an ACK the delayed-ACK debt crossed the server's RTO during the pause
+; (cwnd collapse, retransmit storms, ~25 KB/s).  Only an owed ACK goes
+; out: a duplicate one makes macOS/BSD retransmit at once.  Best-effort:
+; a TX error here surfaces on the next real send.
+;   In:  ISA window open.  Out: CF=1 DSS_WRITE error.
+; ------------------------------------------------------
+FLUSH_PAUSE
+	CALL	@TCP.ACK_OWED
+; FLUSH_MID: write the whole 512-byte file sectors the buffer holds and
+; keep the tail (< 512 bytes past the last sector boundary of the FILE)
+; at the start of the buffer.  DSS writes a partial sector by reading it
+; from disk, patching it and writing it back; whole sectors go straight
+; from WGET_FILE_BUF.  The file position after the buffer is
+; RESUME_OFFSET + BODY_TOTAL, so tail = (its low 16 bits) AND 511.
+FLUSH_MID
+	LD	HL,(RESUME_OFFSET)
+	LD	DE,(BODY_TOTAL_LO)
+	ADD	HL,DE
+	LD	A,H
+	AND	1
+	LD	B,A
+	LD	C,L			; BC = tail
+	LD	HL,(WGET_BUF_LEN)
+	SBC	HL,BC			; CF=0 after AND
+	JR	Z,FLUSH_BUF		; no whole sector in the buffer: write
+	JR	NC,FLUSH_BUF.WRITE	; it all (never at the call sites,
+					; which flush with > 6 KB buffered)
+; FLUSH_BUF: write the accumulated buffer to OUT_FH and reset the fill
+; counter.  No-op when the buffer is empty.
+;   Out: CF=0 ok; CF=1 DSS_WRITE error.
 FLUSH_BUF
 	LD	HL,(WGET_BUF_LEN)
+	LD	BC,0
+; .WRITE: HL = bytes to write from WGET_FILE_BUF (0 = none; DSS_WRITE
+; must never see DE = 0, it would run a 64 KB LDIR), BC = tail kept.
+.WRITE
 	LD	A,H
 	OR	L
 	RET	Z
+	PUSH	BC
+	PUSH	HL
 	; DSS console and file I/O must run with PAGE3 restored.
 	CALL	@ISA.ISA_CLOSE
 	CALL	PROGRESS_TICK
-	LD	HL,(WGET_BUF_LEN)
-	LD	D,H
-	LD	E,L			; DE = byte count
+	POP	DE
+	PUSH	DE
 	LD	HL,WGET_FILE_BUF
 	LD	A,(OUT_FH)
 	LD	C,DSS_WRITE
 	RST	DSS
-	PUSH	AF
-	CALL	@ISA.ISA_OPEN
-	POP	AF
+	POP	DE			; DE = bytes written
+	POP	BC			; BC = tail
+	CALL	@ISA.ISA_OPEN		; keeps every register
 	RET	C
-	LD	HL,0
-	LD	(WGET_BUF_LEN),HL
+	LD	(WGET_BUF_LEN),BC
+	LD	A,B
+	OR	C
+	RET	Z
+	LD	HL,WGET_FILE_BUF
+	ADD	HL,DE
+	LD	DE,WGET_FILE_BUF
+	LDIR
 	OR	A
 	RET
 

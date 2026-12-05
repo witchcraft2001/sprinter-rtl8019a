@@ -25,6 +25,7 @@ EXE_VERSION		EQU 1
 	DEFINE USE_RTL_INIT_NORMAL
 	DEFINE USE_RTL_SEND_FRAME
 	DEFINE USE_RTL_SEND_FRAME_SG
+	DEFINE USE_RTL_TX_CSUM		; TCP checksum summed during the DMA write
 	DEFINE USE_RTL_WAIT_PTX
 	DEFINE USE_RTL_RING_HAS_PACKET
 	DEFINE USE_RTL_READ_PACKET
@@ -37,6 +38,8 @@ EXE_VERSION		EQU 1
 	DEFINE USE_TCP_RELIABLE_SEND
 	DEFINE USE_TCP_BULK_SEND
 	DEFINE USE_TCP_SIDE_FRAME	; TCP_SIDE_FRAME: ACK control during data
+	DEFINE USE_TCP_ACK_OWED		; ACK_OWED before a disk flush
+	DEFINE USE_TCP_RX_DIRECT	; GET payload straight into FTP_DATA_BUF
 	DEFINE USE_FILE
 	DEFINE USE_UTIL_PRINT_DEC_32
 	DEFINE USE_UTIL_TPUT
@@ -64,7 +67,7 @@ HOST_BUF_SIZE	EQU 64
 	; DSS does not load the header: it reads hdr_size bytes of the file
 	; and loads the rest at the code ORG, so the header ORG only places it
 	; ahead of the code in the file.  Loading at 0x4100 instead of 0x4200
-	; gives the image 256 more bytes below TX_BUF (TELNET does the same).
+	; gives the image 256 more bytes below FTP_DATA_BUF (TELNET does the same).
 	ORG 0x4000
 
 EXE_HEADER
@@ -773,6 +776,8 @@ START
 
 	; GET / LIST: receive bytes from data session.
 .DRXLP
+	CALL	RX_PREPARE
+	JP	C,FILE_FAIL
 	CALL	@TCP.RECV
 	JR	NC,.DRX_HAVE
 	; CF=1: peer FIN or error.
@@ -791,6 +796,10 @@ START
 	CALL	HANDLE_DATA_CHUNK
 	JR	.DRXLP
 .DATA_TRANSFER_DONE
+	; Later RECVs (FIN wait, control reply) must not write into the
+	; file buffer.
+	LD	HL,0
+	LD	(@TCP.RX_DIRECT_ROOM),HL
 	; LIST mode: nothing local to flush or close.
 	LD	A,(LIST_MODE)
 	OR	A
@@ -968,7 +977,8 @@ BULK_FILL
 	INC	HL
 	LD	(BODY_TOTAL_HI),HL
 .NO_CARRY
-	CALL	PROGRESS_TICK		; repaints every 4th chunk (8 KB)
+	LD	B,15
+	CALL	PROGRESS_TICK_MASK	; repaints every 16th chunk (32 KB)
 	CALL	BREATHE_AND_CHECK_KEY	; reopens the window
 	POP	DE
 	LD	A,@TCP.F_CANCEL
@@ -1595,6 +1605,15 @@ APPEND_DATA
 	LD	A,B
 	OR	C
 	RET	Z
+	; Direct receive (RX_PREPARE) already put the payload at the end
+	; of the buffer: only the counters move.
+	LD	HL,(FTP_DATA_LEN)
+	LD	DE,FTP_DATA_BUF
+	ADD	HL,DE
+	LD	DE,(TCP_RX_DATA_PTR)
+	OR	A
+	SBC	HL,DE
+	JR	Z,.COUNT
 	; Will (FTP_DATA_LEN + count) exceed FTP_DATA_BUF_SIZE?
 	LD	HL,(FTP_DATA_LEN)
 	ADD	HL,BC
@@ -1602,17 +1621,7 @@ APPEND_DATA
 	OR	A
 	SBC	HL,DE
 	JR	C,.NO_FLUSH
-	; Flush first.  Ack everything received BEFORE the long
-	; write pause: with no unacked data outstanding the server
-	; has nothing to retransmit while we are away, and whatever
-	; it sends meanwhile fits the advertised window (18 of 25 usable
-	; ring pages). Without this the delayed-ACK debt
-	; segments) crossed the server's RTO during the pause --
-	; cwnd collapse + retransmit storms cut GET throughput and
-	; could snowball into a recv timeout.  Best-effort: a TX
-	; error here surfaces on the next real send.
-	CALL	@TCP.SEND_DUP_ACK	; ISA window is open here
-	CALL	FLUSH_DATA
+	CALL	FLUSH_PAUSE
 	RET	C
 .NO_FLUSH
 	; Copy chunk.
@@ -1627,6 +1636,7 @@ APPEND_DATA
 	PUSH	BC			; save count for body counter
 	LDIR
 	POP	BC
+.COUNT
 	; FTP_DATA_LEN += count
 	LD	HL,(FTP_DATA_LEN)
 	ADD	HL,BC
@@ -1680,11 +1690,15 @@ PRINT_PROGRESS
 ; cheapest output the loop can make.
 ; ------------------------------------------------------
 PROGRESS_TICK
+	LD	B,3
+; PROGRESS_TICK_MASK: the same with the repaint mask in B (PUT ticks per
+; 2 KB read and passes 15: one repaint per 32 KB).
+PROGRESS_TICK_MASK
 	LD	A,(DOTS_FLAG)
 	OR	A
 	JR	NZ,.DOT
 	LD	A,(PROG_CNT)
-	AND	3
+	AND	B
 	CALL	Z,PRINT_PROGRESS
 	LD	HL,PROG_CNT
 	INC	(HL)
@@ -1697,30 +1711,102 @@ PROGRESS_TICK
 
 
 ; ------------------------------------------------------
-; FLUSH_DATA: write FTP_DATA_BUF to OUT_FH and reset.
-;   Out: CF=0 ok, CF=1 DSS_WRITE error.
+; RX_PREPARE: before each data-channel RECV of a GET, make room for one
+; full segment (flushing if needed) and let RECV place an in-order
+; payload straight at the end of FTP_DATA_BUF (TCP.RX_DIRECT_PTR/ROOM)
+; instead of copying it out of RX_BUF.  A listing keeps the classic path.
+;   In:  ISA window open.  Out: CF=1 DSS_WRITE error.
 ; ------------------------------------------------------
+RX_PREPARE
+	LD	A,(LIST_MODE)
+	OR	A
+	RET	NZ
+	LD	HL,(FTP_DATA_LEN)
+	LD	DE,FTP_DATA_BUF_SIZE - @TCP.RX_MSS + 1
+	OR	A
+	SBC	HL,DE
+	JR	C,.ROOM_OK		; at least one full segment still fits
+	CALL	FLUSH_PAUSE
+	RET	C
+.ROOM_OK
+	LD	HL,(FTP_DATA_LEN)
+	LD	DE,FTP_DATA_BUF
+	ADD	HL,DE
+	LD	(@TCP.RX_DIRECT_PTR),HL
+	EX	DE,HL
+	LD	HL,FTP_DATA_BUF + FTP_DATA_BUF_SIZE
+	OR	A
+	SBC	HL,DE
+	LD	(@TCP.RX_DIRECT_ROOM),HL
+	RET
+
+
+; ------------------------------------------------------
+; FLUSH_PAUSE: mid-transfer flush.  Acknowledge what RECV still holds
+; back BEFORE the long write pause: with nothing unacknowledged the
+; server has nothing to retransmit while we are away, and what it sends
+; meanwhile fits the advertised window (18 of 25 usable ring pages).
+; Without an ACK the delayed-ACK debt crossed the server's RTO during the
+; pause (cwnd collapse, retransmit storms, recv timeouts).  Only an owed
+; ACK goes out: a duplicate one makes macOS/BSD retransmit at once.
+; Best-effort: a TX error here surfaces on the next real send.
+;   In:  ISA window open.  Out: CF=1 DSS_WRITE error.
+; ------------------------------------------------------
+FLUSH_PAUSE
+	CALL	@TCP.ACK_OWED
+; FLUSH_MID: write the whole 512-byte file sectors the buffer holds and
+; keep the tail (< 512 bytes past the last sector boundary of the FILE)
+; at the start of the buffer.  DSS writes a partial sector by reading it
+; from disk, patching it and writing it back; whole sectors go straight
+; from FTP_DATA_BUF.  The file position after the buffer is
+; RESUME_OFFSET + BODY_TOTAL, so tail = (its low 16 bits) AND 511.
+FLUSH_MID
+	LD	HL,(RESUME_OFFSET)
+	LD	DE,(BODY_TOTAL_LO)
+	ADD	HL,DE
+	LD	A,H
+	AND	1
+	LD	B,A
+	LD	C,L			; BC = tail
+	LD	HL,(FTP_DATA_LEN)
+	SBC	HL,BC			; CF=0 after AND
+	JR	Z,FLUSH_DATA		; no whole sector in the buffer: write
+	JR	NC,FLUSH_DATA.WRITE	; it all (never at the call sites,
+					; which flush with > 6 KB buffered)
+; FLUSH_DATA: write all of FTP_DATA_BUF to OUT_FH and reset.
+;   Out: CF=0 ok, CF=1 DSS_WRITE error.
 FLUSH_DATA
 	LD	HL,(FTP_DATA_LEN)
+	LD	BC,0
+; .WRITE: HL = bytes to write from FTP_DATA_BUF (0 = none; DSS_WRITE must
+; never see DE = 0, it would run a 64 KB LDIR), BC = tail kept after them.
+.WRITE
 	LD	A,H
 	OR	L
 	RET	Z
+	PUSH	BC
+	PUSH	HL
 	; DSS console and file I/O must run with PAGE3 restored.
 	CALL	@ISA.ISA_CLOSE
 	CALL	PROGRESS_TICK
-	LD	HL,(FTP_DATA_LEN)
-	LD	D,H
-	LD	E,L
+	POP	DE
+	PUSH	DE
 	LD	HL,FTP_DATA_BUF
 	LD	A,(OUT_FH)
 	LD	C,DSS_WRITE
 	RST	DSS
-	PUSH	AF
-	CALL	@ISA.ISA_OPEN
-	POP	AF
+	POP	DE			; DE = bytes written
+	POP	BC			; BC = tail
+	CALL	@ISA.ISA_OPEN		; keeps every register
 	RET	C
-	LD	HL,0
-	LD	(FTP_DATA_LEN),HL
+	LD	(FTP_DATA_LEN),BC
+	LD	A,B
+	OR	C
+	RET	Z
+	LD	HL,FTP_DATA_BUF
+	ADD	HL,DE
+	LD	DE,FTP_DATA_BUF
+	LDIR
 	OR	A
 	RET
 
@@ -2421,7 +2507,9 @@ RX_BUF_SIZE	EQU 1518
 
 	MODULE MAIN
 
-TX_BUF		EQU FTP_IMAGE_END
+; TX_BUF sits in the shared-library BSS gap after TCP_BULK_BSS (FTP links
+; no library that uses 0xAD34..0xAFFF), so the code may grow up to 0x8000.
+TX_BUF		EQU TCP_BULK_BSS_BASE + TCP_BULK_BSS_SIZE
 ; The claimed WIN2 page has one exact 8 KB hole below LIBBSS_BASE.  Keep the
 ; file buffer there and move RX after the shared RTL/cmdline state instead of
 ; shortening the file-I/O block.  NETCFG/DHCP own parts of the intervening
@@ -2435,7 +2523,8 @@ RX_BUF		EQU RX_HDR + 4
 	; Reject code growth or memory-map changes before either can create another
 	; silent overlap.  Every bound is exclusive at its right-hand side.
 	ASSERT FTP_DATA_BUF_SIZE = 8192
-	ASSERT TX_BUF + TCP_MAX_FRAME <= FTP_DATA_BUF
+	ASSERT FTP_IMAGE_END <= FTP_DATA_BUF
+	ASSERT TX_BUF + TCP_MAX_FRAME <= APP_BSS_BASE
 	ASSERT FTP_BSS_END = LIBBSS_BASE
 	ASSERT RX_HDR >= LIBBSS_BASE + LIBBSS_SIZE
 	ASSERT RX_BUF + RX_BUF_SIZE <= RESOLVE_BSS_BASE

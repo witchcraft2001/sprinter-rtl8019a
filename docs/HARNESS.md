@@ -183,13 +183,29 @@ code was 0.
                              // so K_CLEAR+CTRLKEY ("drop stale input") does
                              // not eat a scripted keystroke.
                              // apply to WAITKEY, which has no poll to space out)
-  strictClosedChipAccess: true, // default; false disables invariant #8
+  strictClosedChipAccess: true, // default; false disables invariant #9
   fastDelayLoops: true,      // default; false disables DELAY_1MS fast-forward
   poison: true,               // default; fills RAM/NIC-RAM with 0xAA first
   stepLimit: 200000000,
   traceCpu: false, traceDss: false, dumpMemory: [[addr, len], ...],
+                             // traceDss logs each file write as
+                             // `WRITE <name> <bytes> @<offset>`
+  diskWriteMs: 30,           // every DSS WRITE costs this much wire time
+  pcSample: 1,               // profile: program-counter buckets (16 bytes)
+  pcSampleCycles: true,      // ... weighted by T-states, not instructions
+  cpuProbes: { 0x4460: ({ state, read }) => {} }, // call at that PC
 }
 ```
+
+The FTP and HTTP streaming servers (`responders.ftp`, `responders.tcp`
+with `streamAhead`) also take these stream shapes for downloads:
+`dupAckRetransmit: 1` (resend at the first duplicate ACK, like macOS/BSD
+early retransmit), `oooOrder`, `dataOptions` (option bytes on every data
+segment; lower `mss` to keep the frame within 1514 bytes), `overlapAt` /
+`overlapBytes` (one retransmission that starts before data already sent),
+`finWithData` (the FIN rides on the last data segment), `padFrames` (pad
+frames below 60 bytes with 0xEE, as the wire does).  The FTP server
+answers `REST n` and then streams from offset n.
 
 ## Result shape (informal)
 
@@ -197,6 +213,10 @@ code was 0.
 {
   exitCode, output,                 // stdout text, DSS_EXIT code
   transmittedFrames: ['hex', ...],  // frames the driver actually sent
+  badTxChecksums: [{ index, why }], // sent IPv4 frames with a wrong IP,
+                                    // TCP or UDP checksum (the model card
+                                    // and servers accept any bytes)
+  pcSamples,                        // Map bucket -> count (pcSample)
   cleanup: { isaClosed, pagesFreed, filesClosed },
   card: { slot, base, present, mac, par, cr, isr, bnry, curr,
           rxHalted, txAttempts, rxDelivered, stats },
@@ -231,7 +251,10 @@ pages **before** `EXIT` -- it is `false` (and not a bug) for any
    these throw from `rtl8019-model.js` itself.
 7. An unknown I/O port, `strictPc` (PC escaped the loaded image), or the
    step limit.
-8. (Opt-in only, `strictClosedChipAccess: true`) a read/write that lands in
+8. A DSS `WRITE` of 0 bytes.  Real DSS has no `DE=0` check: at a file
+   position that is not sector-aligned it runs `LDIR` with `BC=0`, a 64 KB
+   copy over its own buffer (`Estex-DSS` `API/Write.asm`).
+9. (Opt-in only, `strictClosedChipAccess: true`) a read/write that lands in
    the chip's register aperture address range while the ISA window is
    closed. **Off by default** and recorded (not thrown) otherwise: the chip
    is only ever reachable through the `isaOpen`-gated path, by

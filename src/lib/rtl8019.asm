@@ -1434,6 +1434,131 @@ DMA_WRITE
 	LD	(IX+RTL_CR_OFF),CR_DMA_ABORT	; leave a clean, non-DMA state
 	OR	A
 	RET
+
+	IFDEF	USE_RTL_TX_CSUM
+	IF RTL_DMA_SETTLE > 0
+	ASSERT 0, "USE_RTL_TX_CSUM needs the fast remote-DMA path"
+	ENDIF
+; ------------------------------------------------------
+; DMA_WRITE_CSUM: DMA_WRITE that also sums the bytes it writes as
+; big-endian 16-bit words (a trailing odd byte as a high byte), the
+; ones'-complement way of the IP/TCP checksum, in the same pass.  The
+; sum is one carry chain through the whole loop: LD, INC HL, EXX, EX
+; AF,AF' and DJNZ leave CF alone.  High bytes add into C, low bytes into
+; C' (the alternate set is free: interrupts are off while the ISA window
+; is open, and DSS keeps nothing there).  ~32 T/byte, against 20 for
+; DMA_WRITE plus ~27 for a separate CSUM pass over the same bytes.
+;   In:  HL = source, DE = packet-RAM address, BC = count (1..2047).
+;   Out: CF=0 + HL = folded sum (not complemented); CF=1 RDC timeout.
+;   Trashes A, BC, DE, BC', IX.
+; ------------------------------------------------------
+DMA_WRITE_CSUM
+	LD	IX,(RTL_BASE_PTR)
+	LD	(IX+RTL_CR_OFF),CR_PAGE0_START
+	LD	(IX+RTL_ISR_OFF),ISR_RDC
+	LD	(IX+RTL_RBCR0_OFF),C
+	LD	(IX+RTL_RBCR1_OFF),B
+	LD	(IX+RTL_RSAR0_OFF),E
+	LD	(IX+RTL_RSAR1_OFF),D
+	LD	(IX+RTL_CR_OFF),CR_DMA_WRITE
+	LD	A,C
+	AND	1
+	LD	(.ODD + 1),A		; self-mod: trailing odd byte?
+	SRL	B
+	RR	C			; BC = word count
+	LD	A,C
+	AND	3
+	LD	(.WTAIL + 1),A		; self-mod: words after the groups
+	SRL	B
+	RR	C
+	SRL	B
+	RR	C			; C = 4-word groups (<= 255)
+	PUSH	HL
+	LD	HL,(RTL_BASE_PTR)
+	LD	DE,RTL_DATA_OFF
+	ADD	HL,DE
+	EX	DE,HL			; DE = data port address
+	POP	HL
+	LD	B,C
+	EXX
+	LD	C,0			; C' = low-byte sum
+	EXX
+	LD	C,0			; C = high-byte sum
+	LD	A,B
+	OR	A			; CF=0 starts the chain
+	JR	Z,.WORDS
+.LP8
+	DUP	4
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	ADC	A,C
+	LD	C,A
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	EXX
+	ADC	A,C
+	LD	C,A
+	EXX
+	EDUP
+	DJNZ	.LP8
+.WORDS
+	EX	AF,AF'			; park the chain while testing the count
+.WTAIL
+	LD	A,0			; self-modified: 0..3 words
+	OR	A
+	JR	Z,.ODD
+	LD	B,A
+	EX	AF,AF'
+.WLP
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	ADC	A,C
+	LD	C,A
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	EXX
+	ADC	A,C
+	LD	C,A
+	EXX
+	DJNZ	.WLP
+	EX	AF,AF'
+.ODD
+	LD	A,0			; self-modified: 1 = trailing odd byte
+	OR	A
+	JR	Z,.FOLD
+	LD	B,(HL)
+	LD	A,B
+	LD	(DE),A
+	EX	AF,AF'
+	LD	A,C
+	ADC	A,B			; high byte, low byte of the word is 0
+	LD	C,A
+	EXX
+	LD	A,C
+	ADC	A,0
+	LD	C,A
+	EXX
+	EX	AF,AF'
+.FOLD
+	; The parked carry is out of a low-byte add: it belongs to the high
+	; byte, and a carry out of that one wraps around to the low end.
+	EXX
+	LD	A,C
+	EXX
+	LD	L,A
+	EX	AF,AF'
+	LD	A,C
+	ADC	A,0
+	LD	H,A
+	JR	NC,.SUMMED
+	INC	HL			; H is 0 here: no further carry
+.SUMMED
+	JP	DMA_WRITE.TDONE		; RDC wait; keeps HL
+	ENDIF
 	ENDIF
 
 	IFDEF	UNET_DLL
@@ -1989,7 +2114,30 @@ SEND_FRAME_SG
 ; the read-back verify covers only the header buffer.
 ;   Out: as SEND_FRAME.
 ; ------------------------------------------------------
+	IFDEF	USE_RTL_TX_CSUM
+TX_CSUM_FIELD	EQU	SEND_FRAME.CSUM_FIELD
+; ------------------------------------------------------
+; SEND_FRAME_SG_CSUM (USE_RTL_TX_CSUM): SEND_FRAME_SG that also finishes a
+; 16-bit ones'-complement checksum over the payload while writing it
+; (DMA_WRITE_CSUM), so the caller sums only its headers.
+;   In:  as SEND_FRAME_SG (TX_PAY_LEN >= 1), plus DE = sum of everything
+;        else the checksum covers (not complemented, checksum field taken
+;        as 0) and TX_CSUM_FIELD = address of the big-endian checksum
+;        field inside the header buffer.  The payload must start at an
+;        even offset of the checksummed span.
+;   Out: as SEND_FRAME; the field holds the complemented sum.
+; ------------------------------------------------------
+SEND_FRAME_SG_CSUM
+	LD	(SEND_FRAME.CSUM_PART),DE
+	LD	A,1
+	JR	SEND_FRAME_SG.MODE
+	ENDIF
 SEND_FRAME_SG
+	IFDEF	USE_RTL_TX_CSUM
+	XOR	A
+.MODE
+	LD	(SEND_FRAME.CSUM_ON),A
+	ENDIF
 	LD	(TX_SOURCE_PTR),HL
 	LD	HL,(TX_PAY_LEN)
 	ADD	HL,BC
@@ -2002,6 +2150,9 @@ SEND_FRAME
 	XOR	A
 	LD	(TX_PAY_LEN),A		; plain frame: no payload region
 	LD	(TX_PAY_LEN+1),A
+	IFDEF	USE_RTL_TX_CSUM
+	LD	(.CSUM_ON),A
+	ENDIF
 	ENDIF
 	LD	(TX_SOURCE_PTR),HL
 	; Enforce the Ethernet minimum payload (60 bytes without FCS).
@@ -2089,6 +2240,12 @@ SEND_FRAME
 	LD	E,0
 	LD	BC,(TX_LENGTH)
 	IFDEF	USE_RTL_SEND_FRAME_SG
+	IFDEF	USE_RTL_TX_CSUM
+	LD	A,0
+.CSUM_ON	EQU	$-1		; SEND_FRAME_SG_CSUM: 1
+	OR	A
+	JR	NZ,.CSUM_DMA
+	ENDIF
 	; Header burst = TX_LENGTH - TX_PAY_LEN; then the payload burst
 	; continues at the next packet-RAM address.
 	PUSH	HL
@@ -2115,6 +2272,48 @@ SEND_FRAME
 	LD	HL,(TX_PAY_PTR)
 	CALL	DMA_WRITE
 	JR	C,.DMA_ERROR
+	IFDEF	USE_RTL_TX_CSUM
+	JR	.PAYLOAD_DONE
+.CSUM_DMA
+	; Payload first, summed while it is written; then the header with
+	; the finished checksum.  .CSUM_PART is kept, so a retry writes the
+	; same field again.
+	LD	HL,(TX_LENGTH)
+	LD	BC,(TX_PAY_LEN)
+	OR	A
+	SBC	HL,BC
+	PUSH	HL			; header length
+	LD	A,(RTL_TPSR_PAGE)
+	ADD	A,H
+	LD	D,A
+	LD	E,L
+	LD	HL,(TX_PAY_PTR)
+	CALL	DMA_WRITE_CSUM		; HL = payload sum
+	POP	BC
+	JR	C,.DMA_ERROR
+	LD	DE,0
+.CSUM_PART	EQU	$-2
+	ADD	HL,DE
+	JR	NC,.CSUM_ADDED
+	INC	HL
+.CSUM_ADDED
+	EX	DE,HL
+	LD	HL,0
+.CSUM_FIELD	EQU	$-2
+	LD	A,D
+	CPL
+	LD	(HL),A
+	INC	HL
+	LD	A,E
+	CPL
+	LD	(HL),A
+	LD	HL,(TX_SOURCE_PTR)
+	LD	A,(RTL_TPSR_PAGE)
+	LD	D,A
+	LD	E,0
+	CALL	DMA_WRITE
+	JR	C,.DMA_ERROR
+	ENDIF
 .PAYLOAD_DONE
 	ELSE
 	CALL	DMA_WRITE
@@ -2138,7 +2337,11 @@ SEND_FRAME
 	LD	(TX_LAST_STAGE),A
 	LD	HL,TX_RETRY_LEFT
 	DEC	(HL)
+	IFDEF	USE_RTL_TX_CSUM
+	JP	NZ,.DMA_ATTEMPT		; the checksum branch is in between
+	ELSE
 	JR	NZ,.DMA_ATTEMPT
+	ENDIF
 	CALL	CAPTURE_TX_STATE
 	CALL	TX_COUNT_FAIL
 	SCF
@@ -2630,6 +2833,35 @@ READ_PACKET_COMMON
 	INC	DE
 	INC	DE
 	LD	(.BODY_ADDR),DE
+	IFDEF USE_TCP_RX_DIRECT
+	; Split read for TCP direct receive: the head (SPLIT_HEAD bytes, or
+	; the whole body of a shorter frame) into the caller's buffer, then
+	; the rest wherever TCP.RX_SPLIT_DEST says.  The body starts 4 bytes
+	; into its first ring page, so the head never reaches PSTOP.
+	LD	HL,(.BODY_LEN)
+	LD	BC,SPLIT_HEAD
+	OR	A
+	SBC	HL,BC			; HL = bytes after the head
+	JR	NC,.HEAD_LEN
+	ADD	HL,BC
+	LD	B,H
+	LD	C,L			; short frame: all of it is head
+	LD	HL,0
+.HEAD_LEN
+	PUSH	HL
+	LD	HL,(.BODY_PTR)
+	CALL	DMA_READ		; DE = body address
+	POP	BC
+	RET	C
+	LD	HL,(.BODY_PTR)
+	CALL	@TCP.RX_SPLIT_DEST	; HL = destination, BC = bytes to read
+	LD	DE,(.BODY_ADDR)
+	LD	A,E
+	ADD	A,SPLIT_HEAD
+	LD	E,A
+	CALL	RING_READ
+	RET	C
+	ELSE
 	; remaining_in_ring = PSTOP*256 - body_addr.
 	LD	A,(RTL_PSTOP_PAGE)
 	LD	H,A
@@ -2678,6 +2910,7 @@ READ_PACKET_COMMON
 	LD	E,0
 	CALL	DMA_READ
 	RET	C
+	ENDIF
 .READ_DONE
 	; Advance BNRY = hdr.next - 1, wrap PSTART -> PSTOP-1.
 	IFDEF USE_RTL_PEEK_PACKET
@@ -2742,7 +2975,9 @@ READ_PACKET_COMMON
 .PKT_ADDR	DW 0
 .BODY_LEN	DW 0
 .BODY_ADDR	DW 0
+	IFNDEF USE_TCP_RX_DIRECT
 .FIRST_LEN	DW 0
+	ENDIF
 .HDR_TRIES	DB 0
 	IFDEF USE_RTL_PEEK_PACKET
 .PEEK_MODE	DB 0
@@ -2759,6 +2994,61 @@ COMMIT_PACKET
 	LD	A,1
 	LD	(RTL_RX_TO_TX_PENDING),A
 	RET
+	ENDIF
+
+	IFDEF USE_TCP_RX_DIRECT
+	IFDEF USE_RTL_PEEK_PACKET
+	ASSERT 0, "USE_TCP_RX_DIRECT splits READ_PACKET, not PEEK_PACKET"
+	ENDIF
+	IF RTL_DMA_SETTLE > 0
+	ASSERT 0, "USE_TCP_RX_DIRECT needs the fast remote-DMA path"
+	ENDIF
+; Bytes READ_PACKET reads into the caller's buffer before asking
+; TCP.RX_SPLIT_DEST: Ethernet + IPv4 + TCP headers without options.
+SPLIT_HEAD	EQU 14 + 20 + 20
+
+; ------------------------------------------------------
+; RING_READ: remote-DMA read of BC bytes of a received frame, starting
+; at ring address DE, into (HL); wraps from PSTOP to PSTART.
+;   Out: CF=0 OK (also for BC = 0), CF=1 RDC timeout.
+;   Trashes A, BC, DE, HL, IX.
+; ------------------------------------------------------
+RING_READ
+	LD	A,B
+	OR	C
+	RET	Z
+	PUSH	HL
+	PUSH	BC
+	LD	A,(RTL_PSTOP_PAGE)
+	LD	H,A
+	LD	L,0
+	OR	A
+	SBC	HL,DE			; HL = bytes before PSTOP (> 0)
+	OR	A
+	SBC	HL,BC
+	JR	NC,.ONE
+	ADD	HL,BC
+	LD	B,H
+	LD	C,L			; BC = part before PSTOP
+	POP	HL
+	OR	A
+	SBC	HL,BC
+	EX	(SP),HL			; (SP) = part after PSTART, HL = dst
+	PUSH	HL
+	ADD	HL,BC
+	EX	(SP),HL			; (SP) = dst of the second part
+	CALL	DMA_READ
+	POP	HL
+	POP	BC
+	RET	C
+	LD	A,(RTL_PSTART_PAGE)
+	LD	D,A
+	LD	E,0
+	JP	DMA_READ
+.ONE
+	POP	BC
+	POP	HL
+	JP	DMA_READ
 	ENDIF
 
 ; VALID_RX_PAGE_A: CF=0 if A is in [PSTART, PSTOP), CF=1 otherwise.

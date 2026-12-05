@@ -51,8 +51,9 @@ FTP /?
 |              | send `REST <size>` so the server skips what is     |
 |              | already on disk.  Fails with a hint if the server  |
 |              | rejects REST.  Ignored for PUT and listings.       |
-| `-d`         | Dot progress: print one `.` per 8 KB flush instead |
-|              | of the in-place `<done>KB / <total>KB` counter.    |
+| `-d`         | Dot progress: print one `.` per disk write (about  |
+|              | 7 KB; per 2 KB read for PUT) instead of the        |
+|              | in-place `<done>KB / <total>KB` counter.           |
 |              | The counter is repainted through the DSS console,  |
 |              | which competes with the transfer; run the same     |
 |              | transfer with and without `-d` to measure the cost.|
@@ -144,6 +145,22 @@ RESULT OK
 Listing data is streamed straight to the console (no local file
 is opened); progress dots are not emitted.
 
+## How a download is received
+
+- A data segment that arrives in order is read from the card straight
+  into the 8 KB file buffer; it is not copied a second time.  Anything
+  else (TCP options, a retransmission, a segment after a gap, the control
+  connection) takes the ordinary path through the receive buffer.
+- The buffer goes to disk in whole 512-byte sectors of the file, about
+  7 KB at a time; the last few hundred bytes stay in the buffer for the
+  next write.  DSS writes a partial sector by reading it from disk first,
+  so this saves two sector reads and two extra writes per block.  A
+  resumed (`-r`) file is aligned the same way from its first write on.
+- Before each disk write FTP acknowledges what it has received but not yet
+  acknowledged, so the server has nothing to resend while the disk works.
+  It sends nothing when everything is already acknowledged: a duplicate
+  ACK makes macOS and BSD servers resend a segment at once.
+
 ## How an upload is sent
 
 `PUT` keeps several segments in flight instead of waiting for each one
@@ -167,6 +184,9 @@ card could do.  Now:
   is lost.  When the server acknowledges it, FTP waits up to 1 s for the
   server's own FIN and acknowledges it, so the server can close the data
   connection at once instead of resending its FIN.
+- The TCP checksum of each segment is added up while the segment is
+  copied to the card, not in a separate pass over the data.  The
+  `<done>KB / <total>KB` line is repainted every 32 KB.
 - While the data connection is busy, the server's reply on the control
   connection (`226`, often sent long before a download has been read) is
   acknowledged at once and kept for the end of the transfer.  A server
@@ -200,7 +220,7 @@ The `ovw` field on that line says where the loss is:
 
 The first case (`ovw` non-zero) is what a real card shows when the server
 fills the advertised receive window faster than the Z80 drains the ring,
-typically while an 8 KB block is being written to disk.  The direct client
+typically while a block of about 7 KB is being written to disk.  The direct client
 advertises a two-segment (2920-byte) window at MSS 1460 for exactly this
 reason: two maximum frames occupy 12 of the ring's 25 usable pages, leaving
 room for a stray broadcast and the flush latency.  Advertising three

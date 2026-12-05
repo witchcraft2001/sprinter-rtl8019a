@@ -85,6 +85,17 @@
 	DEFINE	TCP_ZERO_COPY
 	ENDIF
 	ENDIF
+	; USE_RTL_TX_CSUM: BUILD_DATA leaves the TCP checksum to XMIT_DATA, so
+	; every BUILD_DATA must be followed by XMIT_DATA -- true of the
+	; zero-copy EXE senders (SEND, BULK_SEND), not of the DLL.
+	IFDEF	USE_RTL_TX_CSUM
+	IFNDEF	USE_TCP_BULK_SEND
+	ASSERT	0, "USE_RTL_TX_CSUM requires USE_TCP_BULK_SEND"
+	ENDIF
+	IFDEF	UNET_DLL
+	ASSERT	0, "USE_RTL_TX_CSUM is for EXE builds"
+	ENDIF
+	ENDIF
 
 	MODULE TCP
 
@@ -566,6 +577,14 @@ XMIT_DATA
 	LD	A,C
 	CP	60 - 54
 	JR	NC,.SG
+	IFDEF	USE_RTL_TX_CSUM
+	PUSH	HL
+	PUSH	BC
+	CALL	WRITE_TCP_CSUM_DATA_SG	; short segment: software checksum
+	POP	BC
+	POP	HL
+	LD	A,C
+	ENDIF
 	OR	A
 	JR	Z,XMIT_TX_BUF
 	LD	DE,@MAIN.TX_BUF + 54
@@ -574,9 +593,21 @@ XMIT_DATA
 .SG
 	LD	(@RTL.TX_PAY_PTR),HL
 	LD	(@RTL.TX_PAY_LEN),BC
+	IFDEF	USE_RTL_TX_CSUM
+	; The driver sums the payload while writing it to the card and
+	; completes the checksum field from BUILD_DATA's header sum.
+	LD	HL,@MAIN.TX_BUF + 14 + IP_HDR_LEN + 16
+	LD	(@RTL.TX_CSUM_FIELD),HL
+	LD	DE,0
+.HDR_SUM	EQU	$-2			; BUILD_DATA: pseudo-header + TCP header
+	LD	HL,@MAIN.TX_BUF
+	LD	BC,54
+	JP	@RTL.SEND_FRAME_SG_CSUM
+	ELSE
 	LD	HL,@MAIN.TX_BUF
 	LD	BC,54
 	JP	@RTL.SEND_FRAME_SG
+	ENDIF
 	ENDIF
 
 ; ------------------------------------------------------
@@ -942,6 +973,31 @@ WRITE_TUNE_WINDOW
 SEND_DUP_ACK
 	CALL	BUILD_ACK
 	JP	XMIT_TX_BUF
+
+	IFDEF	USE_TCP_ACK_OWED
+; ------------------------------------------------------
+; ACK_OWED (EXE builds): send the cumulative ACK that RECV's delayed-ACK
+; policy is still holding back, and nothing when every received segment
+; is already acknowledged.  For a receiver about to stop reading for a
+; while (a disk flush): the peer then has nothing unacknowledged to time
+; out on.  An unconditional SEND_DUP_ACK there is a DUPLICATE ACK whenever
+; the debt is zero, and macOS/BSD answer it with an early retransmit of a
+; segment we already hold.
+;   In:  ISA window open.  Out: CF=1 on a TX error (debt kept).
+; ------------------------------------------------------
+ACK_OWED
+	IFDEF	UNET_DLL
+	ASSERT	0, "ACK_OWED is for the stand-alone EXE receive path"
+	ENDIF
+	LD	A,(RECV_UNACKED)
+	OR	A
+	RET	Z
+	CALL	SEND_DUP_ACK
+	RET	C
+	XOR	A
+	LD	(RECV_UNACKED),A
+	RET
+	ENDIF
 
 
 ; ------------------------------------------------------
@@ -2217,6 +2273,107 @@ UPDATE_SEND_ACK.ACK_DIFF
 
 	ENDIF
 
+	IFDEF	USE_TCP_RX_DIRECT
+	IFDEF	UNET_DLL
+	ASSERT	0, "USE_TCP_RX_DIRECT is for single-session EXE builds"
+	ENDIF
+	IFDEF	USE_TCP_MULTICHAN
+	ASSERT	0, "USE_TCP_RX_DIRECT is for single-session EXE builds"
+	ENDIF
+	IFDEF	USE_TCP_RX_OOO
+	ASSERT	0, "USE_TCP_RX_DIRECT does not combine with USE_TCP_RX_OOO"
+	ENDIF
+; ------------------------------------------------------
+; Direct receive (USE_TCP_RX_DIRECT).  Before RECV the app may offer free
+; space for the next in-order payload in RX_DIRECT_PTR/RX_DIRECT_ROOM
+; (ROOM = 0, the initial value, means the classic receive).  The driver
+; then reads the first RTL.SPLIT_HEAD bytes of each frame into RX_BUF
+; and asks RX_SPLIT_DEST where the rest goes: an in-order segment of the
+; live session without TCP options that fits goes straight to
+; RX_DIRECT_PTR, sparing the copy out of RX_BUF.  Every other frame --
+; another session, ARP, options, a retransmission, out-of-order data --
+; is read whole into RX_BUF and handled exactly as before.  RECV
+; publishes TCP_RX_DATA_PTR = RX_DIRECT_PTR for a direct segment, so
+; its callers see no difference.  RX_DIRECT_ROOM must be 0 whenever the
+; offered space holds anything live.
+; ------------------------------------------------------
+RX_MSS	EQU	TCP_RECV_MSS_HI * 256 + TCP_RECV_MSS_LO
+
+; RX_SPLIT_DEST: RTL.READ_PACKET's split hook.  ISA window open.
+;   In:  HL = buffer holding the head, BC = frame bytes after it.
+;   Out: HL = where those go, BC = how many of them to read (the rest
+;        is Ethernet padding).  Trashes AF, DE.
+RX_SPLIT_DEST
+	LD	DE,0
+	LD	(RECV.DIRECT),DE
+	PUSH	HL
+	PUSH	BC
+	LD	DE,@MAIN.RX_BUF
+	OR	A
+	SBC	HL,DE
+	JR	NZ,.CLASSIC		; not RECV's buffer
+	LD	HL,0
+.ROOM	EQU	$-2
+	LD	A,H
+	OR	L
+	JR	Z,.CLASSIC
+	CALL	IS_TCP_FROM_PEER
+	JR	NC,.CLASSIC
+	LD	A,(@MAIN.RX_BUF + 14 + IP_HDR_LEN + 12)
+	AND	0xF0
+	CP	0x50
+	JR	NZ,.CLASSIC		; options: the payload starts later
+	LD	A,(@MAIN.RX_BUF + 14 + IP_HDR_LEN + 13)
+	AND	TF_SYN | TF_RST
+	JR	NZ,.CLASSIC
+	LD	HL,@MAIN.RX_BUF + 14 + IP_HDR_LEN + 4	; seq BE
+	LD	DE,TCP_RCV_NXT
+	LD	B,4
+.SEQ
+	LD	A,(DE)
+	CP	(HL)
+	JR	NZ,.CLASSIC
+	INC	HL
+	INC	DE
+	DJNZ	.SEQ
+	; payload = IP total length - 40, must be 1..ROOM and in the frame
+	LD	A,(@MAIN.RX_BUF + 14 + 2)
+	LD	H,A
+	LD	A,(@MAIN.RX_BUF + 14 + 3)
+	LD	L,A
+	LD	DE,IP_HDR_LEN + 20
+	OR	A
+	SBC	HL,DE
+	JR	C,.CLASSIC
+	JR	Z,.CLASSIC
+	EX	DE,HL			; DE = payload length
+	LD	HL,(.ROOM)
+	OR	A
+	SBC	HL,DE
+	JR	C,.CLASSIC
+	POP	HL			; HL = bytes after the head
+	PUSH	HL
+	OR	A
+	SBC	HL,DE
+	JR	C,.CLASSIC
+	POP	BC
+	POP	HL
+	LD	B,D
+	LD	C,E
+	LD	HL,0
+.PTR	EQU	$-2
+	LD	(RECV.DIRECT),HL
+	RET
+.CLASSIC
+	POP	BC
+	POP	HL
+	LD	DE,@RTL.SPLIT_HEAD
+	ADD	HL,DE
+	RET
+RX_DIRECT_PTR	EQU	RX_SPLIT_DEST.PTR
+RX_DIRECT_ROOM	EQU	RX_SPLIT_DEST.ROOM
+	ENDIF
+
 RECV
 	IFNDEF	UNET_DLL
 	IFDEF	USE_TCP_RELIABLE_SEND
@@ -2402,6 +2559,15 @@ RECV
 	LD	B,0
 	ADD	HL,BC
 	LD	(.SEG_PTR),HL
+	IFDEF	USE_TCP_RX_DIRECT
+	LD	HL,0
+.DIRECT	EQU	$-2			; RX_SPLIT_DEST: payload address, 0 = RX_BUF
+	LD	A,H
+	OR	L
+	JR	Z,.IN_RX_BUF
+	LD	(.SEG_PTR),HL
+.IN_RX_BUF
+	ENDIF
 
 	; Validate seq == RCV_NXT.
 	LD	HL,@MAIN.RX_BUF + 14 + IP_HDR_LEN + 4	; seq BE
@@ -3109,7 +3275,18 @@ BUILD_DATA
 	; Checksums.
 	CALL	WRITE_IP_CSUM
 	IFDEF	TCP_ZERO_COPY
+	IFDEF	USE_RTL_TX_CSUM
+	; XMIT_DATA finishes the TCP checksum: the payload is summed on its
+	; way to the card (RTL.SEND_FRAME_SG_CSUM), or here in software for
+	; a 0..5-byte one.  Only the pseudo-header and the header now.
+	CALL	CSUM_PSEUDO
+	LD	DE,@MAIN.TX_BUF + 14 + IP_HDR_LEN
+	LD	BC,20
+	CALL	CSUM_ACCUM_BE
+	LD	(XMIT_DATA.HDR_SUM),HL
+	ELSE
 	CALL	WRITE_TCP_CSUM_DATA_SG
+	ENDIF
 	ELSE
 	CALL	WRITE_TCP_CSUM
 	ENDIF

@@ -17,6 +17,26 @@ function checksum(bytes) {
   return (~sum) & 0xffff;
 }
 
+// txChecksumError(frame): why a transmitted IPv4 frame carries a wrong IP,
+// TCP or UDP checksum, or null when it is right (or is not IPv4).  The model
+// card accepts any bytes, so without this a sender could put a bad checksum
+// on the wire and every responder would still take the payload.
+function txChecksumError(frame) {
+  if (frame.length < 34 || frame[12] !== 8 || frame[13] !== 0 || frame[14] >> 4 !== 4) return null;
+  const ihl = (frame[14] & 15) * 4;
+  const total = (frame[16] << 8) | frame[17];
+  if (14 + total > frame.length || total < ihl) return `IP length ${total} beyond ${frame.length}-byte frame`;
+  if (checksum(Array.from(frame.slice(14, 14 + ihl))) !== 0) return 'IP header checksum';
+  const proto = frame[23];
+  if (proto !== 6 && proto !== 17) return null;
+  if ((frame[20] & 0x3f) || frame[21]) return null;          // a fragment
+  const seg = Array.from(frame.slice(14 + ihl, 14 + total));
+  if (proto === 17 && seg[6] === 0 && seg[7] === 0) return null; // UDP: no checksum
+  const len = seg.length;
+  const pseudo = [...frame.slice(26, 34), 0, proto, len >> 8, len & 255];
+  return checksum([...pseudo, ...seg]) === 0 ? null : `${proto === 6 ? 'TCP' : 'UDP'} checksum`;
+}
+
 function putChecksum(bytes, offset, length, field) {
   bytes[field] = 0; bytes[field + 1] = 0;
   const value = checksum(bytes.slice(offset, offset + length));
@@ -417,7 +437,7 @@ function parseTcpSegment(frame) {
 
 function buildTcpSegment(session, opts) {
   const { flags, seq, ack, payload = [], window = 2680, mss } = opts;
-  const options = mss !== undefined ? [2, 4, (mss >> 8) & 255, mss & 255] : [];
+  const options = opts.options ?? (mss !== undefined ? [2, 4, (mss >> 8) & 255, mss & 255] : []);
   const tcp = [
     (session.serverPort >> 8) & 255, session.serverPort & 255,
     (session.clientPort >> 8) & 255, session.clientPort & 255,
@@ -534,7 +554,8 @@ function tcpStreamAhead(session, card, tcp, seg) {
   const mss = tcp.mss ?? session.clientMss ?? 536;
   const window = tcp.ignoreWindow ? Infinity : (seg.window || 0);
   if (session.sentOffset === undefined) { session.sentOffset = 0; session.ackedOffset = 0; }
-  const acked = (seg.ack - session.responseSeq) >>> 0;
+  let acked = (seg.ack - session.responseSeq) >>> 0;
+  if (tcp.finWithData && acked === total + 1) acked = total;	// the FIN rode on data
   if (acked <= total && acked > session.ackedOffset) {
     session.ackedOffset = acked;
     session.lastProgressMs = card.currentMs;
@@ -565,6 +586,14 @@ function tcpStreamAhead(session, card, tcp, seg) {
 // so overlapping bursts triggered by successive ACKs can never deliver the
 // stream out of order -- a switched Ethernet path does not reorder one
 // sender's stream, and pretending otherwise tests a case that cannot happen.
+// Opt-in stream shapes a real server produces and a receiver must survive:
+//   dataOptions  option bytes (a multiple of 4) on every data segment, as a
+//                timestamp-using peer sends them: the payload starts later
+//   overlapAt    once, at this stream offset, a segment that starts
+//                overlapBytes (default 700) before the data already sent, as
+//                a sender coalescing on retransmit does
+//   finWithData  the segment that ends the stream carries the FIN
+//   padFrames    pad frames below 60 bytes with 0xEE, as the wire does
 function streamEmit(session, card, tcp, mss, window, total) {
   let emitted = 0;
   const gap = tcp.segmentGapMs ?? 1;
@@ -574,12 +603,21 @@ function streamEmit(session, card, tcp, mss, window, total) {
   while (session.sentOffset < total &&
          (session.sentOffset - session.ackedOffset) + mss <= window &&
          emitted < (tcp.maxBurst ?? 8)) {
-    const size = Math.min(mss, total - session.sentOffset);
-    const payload = Array.from(session.responseBytes.subarray(session.sentOffset, session.sentOffset + size));
+    let start = session.sentOffset;
+    if (tcp.overlapAt !== undefined && !session.overlapDone && start >= tcp.overlapAt) {
+      session.overlapDone = true;
+      start -= Math.min(start, tcp.overlapBytes ?? 700);
+    }
+    const end = Math.min(start + mss, total);
+    const size = end - session.sentOffset;
+    const payload = Array.from(session.responseBytes.subarray(start, end));
+    const fin = tcp.finWithData && end === total;
     const segOut = buildTcpSegment(session, {
-      flags: TF_PSH | TF_ACK, seq: (session.responseSeq + session.sentOffset) >>> 0,
-      ack: session.clientNext, payload,
+      flags: TF_PSH | TF_ACK | (fin ? TF_FIN : 0), seq: (session.responseSeq + start) >>> 0,
+      ack: session.clientNext, payload, options: tcp.dataOptions,
     });
+    if (fin) session.finSent = true;
+    if (tcp.padFrames) while (segOut.length < 60) segOut.push(0xee);
     session.sentOffset += size;
     session.nextMs = Math.max((session.nextMs ?? 0), card.currentMs + (tcp.afterMs ?? 1)) + (emitted ? gap : 0);
     card.generated.push(segOut);
@@ -651,7 +689,7 @@ function armRto(session, card, tcp, mss, window, total) {
 // interference bugs was invisible to the test suite.
 //
 // Control port 21 speaks the minimal dialogue FTP.EXE drives: greeting,
-// USER/PASS, TYPE, SIZE, PASV, RETR/STOR, QUIT. Downloads use the same
+// USER/PASS, TYPE, SIZE, REST, PASV, RETR/STOR, QUIT. Downloads use the same
 // window-filling sender and RTO timer as streamAhead; uploads acknowledge and
 // retain every in-sequence data segment so tests can compare the stored file.
 // ---------------------------------------------------------------------
@@ -680,7 +718,7 @@ function ftpStartData(card, ftp) {
   const session = ftp._dataSession;
   if (!session || !ftp._retrIssued || session.streaming) return;
   session.streaming = true;
-  session.responseBytes = ftp._fileBytes;
+  session.responseBytes = ftp._fileBytes.subarray(ftp._restOffset ?? 0);
   session.responseSeq = session.serverSeq;
   session.sentOffset = 0;
   session.ackedOffset = 0;
@@ -888,6 +926,10 @@ function respondFtp(frame, card, ftp) {
       else if (verb === 'PASS') ftpReply(session, card, ftp, '230 Guest login ok, access restrictions apply.');
       else if (verb === 'TYPE') ftpReply(session, card, ftp, '200 Type set to I.');
       else if (verb === 'SIZE') ftpReply(session, card, ftp, `213 ${ftp._fileBytes.length}`);
+      else if (verb === 'REST') {
+        ftp._restOffset = parseInt(line.slice(5), 10);
+        ftpReply(session, card, ftp, `350 Restarting at ${ftp._restOffset}. Send STORE or RETRIEVE.`);
+      }
       else if (verb === 'PASV') {
         const p = ftp._pasvPort, ip = session.serverIp;
         ftpReply(session, card, ftp, `227 Entering Passive Mode (${ip[0]},${ip[1]},${ip[2]},${ip[3]},${p >> 8},${p & 255})`);
@@ -1171,7 +1213,7 @@ function respond(frame, card, scenario) {
 }
 
 module.exports = {
-  checksum, putChecksum, padTo60,
+  checksum, putChecksum, padTo60, txChecksumError,
   isArpRequest, buildArpReply, buildArpRequest,
   icmpEchoRequest, buildIcmpReply, buildIcmpUnreachable,
   udpDatagram, buildUdpReply,

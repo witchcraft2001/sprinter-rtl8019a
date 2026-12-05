@@ -107,6 +107,48 @@ const arpToServer = { mac: [2, 0, 0, 0, 0, 1] };
   assert.strictEqual(Buffer.from(data.data || data).toString(), '0123456789ABCDEF');
   checkCleanupClaimedPage(r);
 }
+// A streaming HTTP peer that answers a duplicate ACK with an immediate
+// retransmission (macOS/BSD early retransmit).  WGET must ACK only what
+// RECV still owes before each disk flush, take in-order body segments
+// straight into its file buffer, and flush whole 512-byte sectors -- also
+// when resuming from an offset that is not sector-aligned.
+{
+  const lst = fs.readFileSync(path.join(root, 'build', 'WGET.lst'), 'latin1').split('\n')
+    .filter((line) => /\tLD\t\(RECV\.DIRECT\),HL/.test(line));
+  assert.strictEqual(lst.length, 1);
+  const directHit = parseInt(lst[0].match(/^\s*\d+\+*\s+([0-9A-F]{4})/)[1], 16);
+  const body = Buffer.from(Array.from({ length: 389579 }, (_, i) => (i * 7 + (i >> 8)) & 255));
+  for (const have of [0, 1001]) {
+    const tcp = { body: body.subarray(have), streamAhead: true, dupAckRetransmit: 1, padFrames: true, afterMs: 1,
+      ...(have ? { status: 206 } : {}) };
+    let direct = 0;
+    const r = run('WGET', `http://192.168.7.1/big.bin ${have ? '-r' : '-y'}`, {
+      environment: { ...NET_ENV }, diskWriteMs: 30, stepLimit: 900_000_000, traceDss: true,
+      ...(have ? { files: { 'C:\\NET\\BIG.BIN': body.subarray(0, have) } } : {}),
+      responders: { arp: arpToServer, tcp },
+      cpuProbes: { [directHit]: () => { direct++; } },
+    });
+    assert.strictEqual(r.exitCode, 0, r.output);
+    const data = r.files['C:\\NET\\BIG.BIN'];
+    assert.ok(Buffer.from(data.data || data).equals(body), `WGET from ${have}: file must be byte-identical`);
+    let last = null, dups = 0;
+    for (const hex of r.transmittedFrames) {
+      const seg = parseTcpSegment(Buffer.from(hex, 'hex'));
+      if (!seg || seg.dstPort !== 80 || seg.payload.length || (seg.flags & 0x07)) continue;
+      if (seg.ack === last) dups++;
+      last = seg.ack;
+    }
+    assert.strictEqual(dups, 0, `WGET from ${have}: a clean download must send no duplicate ACK`);
+    const session = Object.values(tcp._sessions)[0];
+    assert.strictEqual(session.retransmits ?? 0, 0, `WGET from ${have}: no retransmission`);
+    assert.ok(direct >= Math.floor((body.length - have) / 1460) - 6, `WGET from ${have}: only ${direct} direct segments`);
+    const writes = r.dssEvents.filter((e) => e.startsWith('WRITE ')).map((e) => e.match(/ (\d+) @(\d+)$/));
+    assert.strictEqual(+writes[0][2], have);
+    writes.slice(0, -1).forEach((m) => assert.strictEqual((+m[1] + +m[2]) % 512, 0, `WGET from ${have}: ${m[0]}`));
+    assert.deepStrictEqual(r.badTxChecksums, []);
+    checkCleanupClaimedPage(r);
+  }
+}
 // KNOWN BUG (reported upstream, not fixed here): wget.asm opens the local
 // output file (OUT_FH) once, before the resolve/ARP/connect sequence for
 // the first hop -- but RESOLVE_FAIL, ARP_TIMEOUT, and TCP_OPEN_FAIL all

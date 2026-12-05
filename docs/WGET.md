@@ -23,8 +23,9 @@ WGET /?
 |            | `Range: bytes=<size>-` from the server.  Expects a   |
 |            | 206 reply; a 200 (server without Range support)      |
 |            | aborts with a hint instead of corrupting the file.   |
-| `-d`       | Dot progress: print one `.` per 8 KB flush instead   |
-|            | of the in-place `<done>KB / <total>KB` counter.      |
+| `-d`       | Dot progress: print one `.` per disk write (about    |
+|            | 7 KB) instead of the in-place `<done>KB / <total>KB` |
+|            | counter.                                             |
 |            | The counter is repainted through the DSS console,    |
 |            | which competes with the transfer; run the same       |
 |            | download with and without `-d` to measure the cost.  |
@@ -43,6 +44,14 @@ WGET /?
   `<doneKB>KB / <totalKB>KB` progress line is repainted in
   place during the download (total from `Content-Length`,
   `?` when the server does not announce it).
+- Body segments that arrive in order are read from the card
+  straight into that buffer, without a second copy.  The
+  buffer goes to disk in whole 512-byte sectors of the file
+  (about 7 KB at a time, also after `-r`), which spares DSS
+  reading back a partial sector before each write.  Before a
+  write WGET acknowledges whatever it still owes the server,
+  and sends nothing when all is acknowledged: a duplicate ACK
+  makes macOS and BSD servers resend a segment at once.
 - End-of-run summary prints byte count and KB/s (or B/s for
   low-rate transfers) using DSS clock deltas.
 

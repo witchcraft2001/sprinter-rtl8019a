@@ -421,17 +421,22 @@ function runExe(exePath, args = '', inputScenario = {}) {
         if (!file) throw new Error(`WRITE of unknown handle ${s.a}`);
         fileWriteCalls++;
         const requested = (s.d << 8) | s.e;
+        // Real DSS has no DE=0 check: at a position that is not sector
+        // aligned its partial-sector path runs LDIR with BC=0 -- 64 KB over
+        // its own buffer (Estex-DSS API/Write.asm).  Never legal.
+        if (requested === 0) throw new Error(`DSS WRITE of 0 bytes to ${file.name} at ${file.offset}`);
         if (scenario.fileWriteFailAt === fileWriteCalls ||
             (scenario.diskFullAfter !== undefined && totalWritten + requested > scenario.diskFullAfter)) {
           s.a = 1; setCarry(s, true); return ret(s);
         }
         const source = (s.h << 8) | s.l;
+        const start = file.offset;
         const end = file.offset + requested;
         const data = Buffer.alloc(Math.max(file.data.length, end));
         file.data.copy(data);
         for (let i = 0; i < requested; i++) data[file.offset + i] = rd(source + i);
         file.data = data; file.offset = end; files.set(file.name, data); totalWritten += requested;
-        if (scenario.traceDss) dssEvents.push(`WRITE ${file.name} ${requested}`);
+        if (scenario.traceDss) dssEvents.push(`WRITE ${file.name} ${requested} @${start}`);
         // The disk write costs wire time: frames keep arriving meanwhile.
         if (scenario.diskWriteMs) advanceWireMs(scenario.diskWriteMs);
         setCarry(s, false); return ret(s);
@@ -675,8 +680,10 @@ function runExe(exePath, args = '', inputScenario = {}) {
   // cycle cost is spread over library code, the DLL and the RST trampolines.
   // Key is `pc` for program code and `pc|0x10000` while the ISA window is
   // open, which is exactly the time spent inside the network DLL.
+  // scenario.pcSampleCycles (with pcSample: 1): weight each bucket by the
+  // T-states its instructions took instead of counting them.
   const pcSamples = scenario.pcSample ? new Map() : null;
-  let sampleTick = 0;
+  let sampleTick = 0, cycleKey = null;
   let nextTickCycles = timer ? timer.ms * timer.cyclesPerMs : Infinity;
   let scratchPage = 63;   // a real page, just not one this program mapped
   if (timer) {
@@ -699,7 +706,8 @@ function runExe(exePath, args = '', inputScenario = {}) {
       if (pcSamples && ++sampleTick >= scenario.pcSample) {
         sampleTick = 0;
         const key = (st0.pc & 0xfff0) | (isaOpen ? 0x10000 : 0);
-        pcSamples.set(key, (pcSamples.get(key) || 0) + 1);
+        if (scenario.pcSampleCycles) cycleKey = key;
+        else pcSamples.set(key, (pcSamples.get(key) || 0) + 1);
       }
       // Test-only observation/injection at actual assembled instruction boundaries.
       scenario.cpuProbes?.[st0.pc]?.({ state: st0, read: rd, write: wr, card, win, logicalMs, cycles });
@@ -757,7 +765,11 @@ function runExe(exePath, args = '', inputScenario = {}) {
         s.sp = (s.sp + 2) & 0xffff;
         s.iff1 = 1; s.iff2 = 1;        // the real handler EIs before its RETI
         cpu.setState(s);
-      } else cycles += cpu.run_instruction() || 0;
+      } else {
+        const t = cpu.run_instruction() || 0;
+        cycles += t;
+        if (cycleKey !== null) { pcSamples.set(cycleKey, (pcSamples.get(cycleKey) || 0) + t); cycleKey = null; }
+      }
 
       if (++steps > limit) {
         // A scripted run that spins here has almost always run out of keys: the
@@ -790,6 +802,9 @@ function runExe(exePath, args = '', inputScenario = {}) {
     exitCode,
     output: stdout,
     transmittedFrames: card.transmitted.map(hex),
+    // Every transmitted IPv4 frame whose IP/TCP/UDP checksum is wrong.
+    badTxChecksums: card.transmitted.map((f, index) => ({ index, why: netBuilders.txChecksumError(f) }))
+      .filter((e) => e.why),
     generatedFrames: card.generated.map(hex),
     rxPending: card.pending.length,
     cleanup: {
