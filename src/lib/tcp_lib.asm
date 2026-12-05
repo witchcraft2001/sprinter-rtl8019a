@@ -2335,6 +2335,9 @@ RECV
 	JR	.PEER_SEG
 	ELSE
 	JR	C,.PEER_SEG
+	IFDEF	USE_TCP_SIDE_FRAME
+	CALL	@MAIN.TCP_SIDE_FRAME	; the app's other, swapped-out session
+	ENDIF
 	IFDEF	USE_ARP_ANSWER
 	CALL	@ARP.ANSWER_REQUEST	; see WAIT_SYN_ACK for rationale
 	ENDIF
@@ -2755,6 +2758,31 @@ RECV
 .DELTA_LO	DW 0		; low 16 bits of RCV_NXT - seq
 	IFDEF	USE_TCP_RX_OOO
 .FRAME_LEN	DW 0
+	ENDIF
+
+	IFDEF	USE_TCP_SIDE_FRAME
+	IFDEF	USE_TCP_RX_OOO
+	ASSERT 0, "RECV_FRAME skips the OOO frame validation"
+	ENDIF
+	IFDEF	USE_TCP_MULTICHAN
+	ASSERT 0, "multichannel builds queue foreign frames instead"
+	ENDIF
+; ------------------------------------------------------
+; RECV_FRAME (USE_TCP_SIDE_FRAME): run RECV's segment handling once on
+; the frame already in RX_BUF, for the context the caller just restored.
+; An app that swaps two sessions (FTP) calls it from its
+; @MAIN.TCP_SIDE_FRAME hook, which RECV invokes for every frame that is
+; not from the live session; the hook must have checked
+; IS_TCP_FROM_PEER against the restored context first.  RECV's state for
+; the suspended outer call is per-frame, so the nested use is safe.
+;   Out: as RECV.  Every "keep waiting" outcome (pure ACK, duplicate,
+;        out of order) returns at once as F_TIMEOUT, because the
+;        one-tick budget runs out before anything is polled.
+; ------------------------------------------------------
+RECV_FRAME
+	LD	HL,1
+	LD	(TCP_TIMEOUT_LEFT),HL
+	JP	RECV.PEER_SEG
 	ENDIF
 
 ; Counter of segments processed since the last outbound ACK.  Reset

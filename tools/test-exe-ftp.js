@@ -77,9 +77,10 @@ const MODLAND_GREETING = [
 
 { // Small download: the whole control dialogue plus a one-flush transfer.
   const file = payload(4096);
+  const ftp = { file };
   const r = run('192.168.7.1 SMALL.BIN -y', {
     environment: { ...NET_ENV },
-    responders: { arp: arpToServer, ftp: { file } },
+    responders: { arp: arpToServer, ftp },
   });
   assert.strictEqual(r.exitCode, 0);
   assert.match(r.output, /220 harness FTP server ready\./);
@@ -88,6 +89,7 @@ const MODLAND_GREETING = [
   assert.match(r.output, /226 Transfer complete\./);
   assert.match(r.output, /Done\. 4096 bytes received\./);
   assert.match(r.output, /RESULT OK/);
+  assert.ok(ftp.ctrlFinAcked, "the server's control FIN after 221 must be ACKed");
   const data = r.files['C:\\NET\\SMALL.BIN'] || r.files['C:\\SMALL.BIN'];
   assert.ok(data, 'expected the downloaded file to exist');
   assert.ok(Buffer.from(data.data || data).equals(file), 'downloaded file must be byte-identical');
@@ -112,6 +114,27 @@ const MODLAND_GREETING = [
   const data = r.files['C:\\NET\\IM2.TXT'] || r.files['C:\\IM2.TXT'];
   assert.ok(Buffer.from(data.data || data).equals(file),
     'a 380 KB download must arrive byte-identical');
+  checkCleanupClaimedPage(r);
+}
+
+{ // "226" while the download is still running: the server has written the
+  // whole file into its socket buffer and closed, so the reply arrives with
+  // the first data.  It must be ACKed during the data phase -- with a slow
+  // disk the transfer outlives the server's retransmissions, and macOS then
+  // reset the control connection -- and must still be printed at the end
+  // (the harness server sends it only once).
+  const file = payload(48 * 1024);
+  const ftp = { file, early226: true };
+  const r = run('192.168.7.1 EARLY.BIN -y', {
+    environment: { ...NET_ENV }, diskWriteMs: 400, stepLimit: 900_000_000,
+    responders: { arp: arpToServer, ftp },
+  });
+  assert.strictEqual(r.exitCode, 0);
+  assert.match(r.output, /226 Transfer complete\./);
+  assert.match(r.output, /Done\. 49152 bytes received\./);
+  assert.ok(ftp.ack226?.duringData, `226 must be ACKed before the data closes: ${JSON.stringify(ftp.ack226)}`);
+  const data = r.files['C:\\NET\\EARLY.BIN'] || r.files['C:\\EARLY.BIN'];
+  assert.ok(Buffer.from(data.data || data).equals(file), 'download must be byte-identical');
   checkCleanupClaimedPage(r);
 }
 
@@ -234,6 +257,9 @@ const putOk = (r, ftp, name, file) => {
   assert.match(r.output, new RegExp(`Done\\. ${file.length} bytes sent\\.`));
   assert.match(r.output, /RESULT OK/);
   assert.ok(ftp.uploads?.[name]?.equals(file), `${name}: upload must be byte-identical`);
+  assert.ok(ftp.stats.serverFinAcked, `${name}: the server's data FIN must be ACKed`);
+  assert.ok(ftp.ack226, `${name}: the 226 must be ACKed`);
+  assert.ok(ftp.ctrlFinAcked, `${name}: the control FIN after 221 must be ACKed`);
   checkCleanupClaimedPage(r);
 };
 
@@ -284,6 +310,30 @@ for (const uploadOoo of [true, false]) {
   putOk(r, ftp, 'MANY.BIN', file);
   assert.strictEqual(lost.size, 0, 'every planned loss must have happened');
   assert.strictEqual(ftp.dropFin, 0, 'the FIN must have been resent');
+}
+
+{ // The server's own data FIN. The harness server ACKs the client's FIN,
+  // sends "226" on the control connection and only then closes its socket.
+  // The 226 therefore reaches the client while BULK_SEND is waiting for that
+  // FIN on the data connection: TCP_SIDE_FRAME must keep it (the harness
+  // server never retransmits a reply) and the FIN must still be ACKed.
+  // Before, the FIN went unACKed and pyftpdlib resent it ~13 times.
+  for (const serverFinMs of [5, 600]) {
+    const file = payload(20000);
+    const ftp = realisticPeer({ serverFinMs });
+    const r = putRun('FIN.BIN', file, ftp);
+    putOk(r, ftp, 'FIN.BIN', file);
+    assert.match(r.output, /226 Transfer complete\./);
+  }
+  // A server that never closes costs at most the bounded FIN wait.
+  const file = payload(20000);
+  const ftp = realisticPeer({ serverFinMs: null });
+  const r = putRun('NOFIN.BIN', file, ftp);
+  assert.strictEqual(r.exitCode, 0, 'a missing server FIN is not an error');
+  assert.match(r.output, /226 Transfer complete\./);
+  assert.ok(ftp.uploads?.['NOFIN.BIN']?.equals(file));
+  assert.ok(r.logicalMs < 1500, `waited ${r.logicalMs} ms for the server FIN`);
+  checkCleanupClaimedPage(r);
 }
 
 { // A server announcing MSS 536 gets 536-byte segments, still pipelined.

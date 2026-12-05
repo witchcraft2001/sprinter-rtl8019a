@@ -53,7 +53,8 @@
 ;   In:  A = 1 to end the stream with FIN, 0 to leave it open.
 ;        TCP state ESTAB, ISA window open.
 ;   Out: CF=0 every byte (and the FIN) acknowledged; with FIN the
-;        session is ST_CLOSED and TCP.CLOSE is a no-op.
+;        peer's own FIN is ACKed too (waited for up to BULK_FIN_WAIT),
+;        the session is ST_CLOSED and TCP.CLOSE is a no-op.
 ;        CF=1 TCP_LAST_FAIL = F_TIMEOUT (no progress), F_RST, F_CANCEL,
 ;        F_BAD_SEG (peer FIN before the end), or the producer's code.
 ;        SND_UNA = SND_NXT = first unacknowledged octet either way.
@@ -69,6 +70,7 @@ BULK_RTO_INIT	EQU 500		; ms; above any delayed-ACK timer
 BULK_RTO_MAX	EQU 4000
 BULK_TRIES	EQU 6		; RTOs without progress before F_TIMEOUT
 BULK_DUPACK	EQU 3
+BULK_FIN_WAIT	EQU 1000		; ms for the peer's FIN after ours is ACKed
 BULK_MIN_SEG	EQU 256		; smallest window-limited segment worth sending
 BULK_MSS_MAX	EQU 1460
 BULK_MSS_MIN	EQU 64
@@ -174,7 +176,8 @@ BULK_SEND
 
 .LOOP
 	; Done before draining: the frame behind the final ACK is usually the
-	; FTP "226" on the other connection, and RECV would discard it.
+	; peer's FIN or the FTP "226" on the other connection; .DONE handles
+	; both instead of feeding them to .ON_ACK.
 	CALL	.IS_DONE
 	JP	Z,.DONE
 	; Acknowledgements next: they free ring space and open the window.
@@ -306,7 +309,7 @@ BULK_SEND
 	JR	Z,.PEER_FIN
 	LD	A,(TCP_LAST_FAIL)
 	CP	F_TIMEOUT
-	JR	NZ,.FATAL		; RST, cancel, ACK transmit failure
+	JP	NZ,.FATAL		; RST, cancel, ACK transmit failure
 	JP	.LOOP
 .SEGMENT
 	CALL	.ON_ACK
@@ -362,15 +365,30 @@ BULK_SEND
 	JP	.LOOP
 
 .DONE
+	CALL	.FINISH
 	LD	A,(TCP_BULK_FIN)
 	OR	A
 	JR	Z,.STAY_OPEN
+	; FIN-WAIT-2: our FIN is acknowledged and the peer's own FIN normally
+	; follows within milliseconds (its application closes on our end of
+	; stream).  Left unacknowledged, the peer resends it for its whole
+	; retransmission budget -- a dozen frames from pyftpdlib.  RECV ACKs
+	; an in-sequence FIN by itself, so one bounded RECV is the whole
+	; handshake; its outcome does not matter, every byte is confirmed.
+	; A two-session app must define USE_TCP_SIDE_FRAME, or this wait
+	; consumes and drops its other session's frames (FTP's "226").
+	LD	A,(TCP_STATE)
+	CP	ST_CLOSE_WAIT
+	JR	Z,.CLOSED		; FIN+ACK came together, already ACKed
+	LD	HL,BULK_FIN_WAIT
+	LD	(RECV_TIMEOUT),HL
+	CALL	RECV
+.CLOSED
 	XOR	A
-	LD	(TCP_STATE),A		; ST_CLOSED: the FIN is acknowledged
+	LD	(TCP_STATE),A		; ST_CLOSED
 .STAY_OPEN
-	LD	(TCP_LAST_FAIL),A	; A = 0 on both paths
-	CALL	.FINISH
-	OR	A
+	XOR	A			; CF=0
+	LD	(TCP_LAST_FAIL),A
 	RET
 .FATAL
 	CALL	.FINISH

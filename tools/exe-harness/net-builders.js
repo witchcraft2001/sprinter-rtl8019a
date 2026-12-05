@@ -655,7 +655,7 @@ function armRto(session, card, tcp, mss, window, total) {
 // window-filling sender and RTO timer as streamAhead; uploads acknowledge and
 // retain every in-sequence data segment so tests can compare the stored file.
 // ---------------------------------------------------------------------
-function ftpReply(session, card, ftp, text) {
+function ftpReply(session, card, ftp, text, afterMs) {
   const bytes = Buffer.from(text + '\r\n', 'latin1');
   const seg = buildTcpSegment(session, {
     flags: TF_PSH | TF_ACK, seq: session.serverSeq, ack: session.clientNext,
@@ -663,7 +663,17 @@ function ftpReply(session, card, ftp, text) {
   });
   session.serverSeq = (session.serverSeq + bytes.length) >>> 0;
   card.generated.push(seg);
-  card.schedule(ftp.afterMs ?? 1, seg);
+  card.schedule(afterMs ?? ftp.afterMs ?? 1, seg);
+}
+
+// The transfer result on the control connection.  Records where it ends so
+// the control branch can tell when (and in which phase) the client ACKed it.
+function ftpSend226(card, ftp, text = '226 Transfer complete.') {
+  ftp._sent226 = true;
+  const ctrl = Object.values(ftp._sessions).find((s) => s.control);
+  if (!ctrl || !text) return;
+  ftpReply(ctrl, card, ftp, text);
+  ftp._end226 = ctrl.serverSeq;
 }
 
 function ftpStartData(card, ftp) {
@@ -676,6 +686,10 @@ function ftpStartData(card, ftp) {
   session.ackedOffset = 0;
   streamEmit(session, card, ftp, ftp.mss ?? session.clientMss ?? 1460,
     ftp.ignoreWindow ? Infinity : (session.lastWindow || 2920), session.responseBytes.length);
+  // early226: the server wrote the whole file into its socket buffer and
+  // closed at once (pyftpdlib, vsftpd with a file that fits), so "226"
+  // arrives while the client is still reading the data connection.
+  if (ftp.early226 && !ftp._sent226) ftpSend226(card, ftp);
 }
 
 function respondFtp(frame, card, ftp) {
@@ -714,6 +728,7 @@ function respondFtp(frame, card, ftp) {
   }
 
   if (!session.control) {
+    if (seg.flags & TF_FIN) ftp._clientDataFin = true;
     // STOR data connection: retain each in-sequence byte and cumulatively ACK
     // it. Duplicate TCP segments are ACKed again without duplicating data.
     // Opt-in receiver realism (defaults keep the original lock-step peer):
@@ -724,10 +739,16 @@ function respondFtp(frame, card, ftp) {
     //   zeroWindowAt/Ms     after this many accepted bytes advertise window 0
     //                       (dropping payload) for zeroWindowMs, then reopen
     //   dropFin             number of in-sequence FINs to lose
+    //   serverFinMs         after the client's FIN: ACK it, send "226",
+    //                       then this much later the server's own FIN, as
+    //                       a real server closing its socket does (default
+    //                       5; null = never close)
     // ftp.stats records what the sender put on the wire.
     if (ftp._storIssued) {
       const st = ftp.stats = ftp.stats ||
         { dataSegments: 0, maxPayload: 0, maxAhead: 0, acks: 0, closedWindowSegments: 0 };
+      if (session.serverFinSeq !== undefined && (seg.flags & TF_ACK) &&
+          seg.ack === ((session.serverFinSeq + 1) >>> 0)) st.serverFinAcked = true;
       session.lastAck = session.lastAck ?? session.clientNext;
       const window = () => (session.windowClosed ? 0 : (ftp.uploadWindow ?? 2680));
       const sendAck = (delay) => {
@@ -813,10 +834,16 @@ function respondFtp(frame, card, ftp) {
         }
       }
       if (acceptedFin && !ftp._sent226) {
-        ftp._sent226 = true;
-        const ctrl = Object.values(ftp._sessions).find((s) => s.control);
-        const finalReply = ftp.uploadReply ?? '226 Transfer complete.';
-        if (ctrl && finalReply) ftpReply(ctrl, card, ftp, finalReply);
+        ftpSend226(card, ftp, ftp.uploadReply ?? '226 Transfer complete.');
+        const finMs = ftp.serverFinMs === undefined ? 5 : ftp.serverFinMs;
+        if (finMs !== null) {
+          session.serverFinSeq = session.serverSeq;
+          const fin = buildTcpSegment(session, {
+            flags: TF_FIN | TF_ACK, seq: session.serverSeq, ack: session.clientNext, window: window(),
+          });
+          card.generated.push(fin);
+          card.schedule(finMs, fin);
+        }
       }
       return;
     }
@@ -826,15 +853,21 @@ function respondFtp(frame, card, ftp) {
     if (session.streaming && !(seg.flags & TF_FIN)) {
       tcpStreamAhead(session, card, ftp, seg);
       if (session.finSent && !ftp._sent226 && session.ackedOffset >= session.responseBytes.length) {
-        ftp._sent226 = true;
-        const ctrl = Object.values(ftp._sessions).find((s) => s.control);
-        if (ctrl) ftpReply(ctrl, card, ftp, '226 Transfer complete.');
+        ftpSend226(card, ftp);
       }
     }
     return;
   }
 
-  // Control connection: parse whole command lines.
+  // Control connection.  ack226 records the first ACK covering "226" and
+  // whether the client's data connection was still open when it came.
+  if (ftp._end226 !== undefined && !ftp.ack226 && (seg.flags & TF_ACK) &&
+      ((seg.ack - ftp._end226) | 0) >= 0) {
+    ftp.ack226 = { ms: card.currentMs, duringData: !ftp._clientDataFin };
+  }
+  if (session.serverFinSeq !== undefined && (seg.flags & TF_ACK) &&
+      seg.ack === ((session.serverFinSeq + 1) >>> 0)) ftp.ctrlFinAcked = true;
+  // Parse whole command lines.
   if (seg.payload.length) {
     if (seg.seq === session.clientNext) {
       session.clientNext = (seg.seq + seg.payload.length) >>> 0;
@@ -875,7 +908,15 @@ function respondFtp(frame, card, ftp) {
         ftpReply(session, card, ftp, '150 Opening ASCII mode data connection for file list.');
         ftp._retrIssued = true;
         ftpStartData(card, ftp);
-      } else if (verb === 'QUIT') ftpReply(session, card, ftp, '221 Goodbye.');
+      } else if (verb === 'QUIT') {
+        // A real server closes its side right after "221"; ctrlFinAcked
+        // records whether the client acknowledged that FIN.
+        ftpReply(session, card, ftp, '221 Goodbye.');
+        session.serverFinSeq = session.serverSeq;
+        const fin = buildTcpSegment(session, { flags: TF_FIN | TF_ACK, seq: session.serverSeq, ack: session.clientNext });
+        card.generated.push(fin);
+        card.schedule((ftp.afterMs ?? 1) + 1, fin);
+      }
       else ftpReply(session, card, ftp, '200 ok.');
     }
     session.request = Buffer.from(text, 'latin1');

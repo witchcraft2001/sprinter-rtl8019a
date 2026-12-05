@@ -164,7 +164,14 @@ card could do.  Now:
 - A server that closes its window (zero window) is probed until it
   reopens it.
 - The end of the file is marked with a FIN, and the FIN is resent if it
-  is lost.
+  is lost.  When the server acknowledges it, FTP waits up to 1 s for the
+  server's own FIN and acknowledges it, so the server can close the data
+  connection at once instead of resending its FIN.
+- While the data connection is busy, the server's reply on the control
+  connection (`226`, often sent long before a download has been read) is
+  acknowledged at once and kept for the end of the transfer.  A server
+  therefore never sees that reply go unacknowledged, however slow the
+  local disk is.
 
 The upload fails with `[E] data send failed, code 0x02` only after six
 timeouts in a row with no progress (about 15 s of silence).  It then

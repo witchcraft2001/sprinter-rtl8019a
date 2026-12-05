@@ -36,6 +36,7 @@ EXE_VERSION		EQU 1
 	DEFINE USE_TCP
 	DEFINE USE_TCP_RELIABLE_SEND
 	DEFINE USE_TCP_BULK_SEND
+	DEFINE USE_TCP_SIDE_FRAME	; TCP_SIDE_FRAME: ACK control during data
 	DEFINE USE_FILE
 	DEFINE USE_UTIL_PRINT_DEC_32
 	DEFINE USE_UTIL_TPUT
@@ -60,7 +61,11 @@ HOST_BUF_SIZE	EQU 64
 
 	MODULE MAIN
 
-	ORG 0x4100
+	; DSS does not load the header: it reads hdr_size bytes of the file
+	; and loads the rest at the code ORG, so the header ORG only places it
+	; ahead of the code in the file.  Loading at 0x4100 instead of 0x4200
+	; gives the image 256 more bytes below TX_BUF (TELNET does the same).
+	ORG 0x4000
 
 EXE_HEADER
 	DB "EXE"
@@ -77,7 +82,7 @@ EXE_HEADER
 					; START moves it into WIN2
 	DS 234, 0
 
-	ORG 0x4200
+	ORG 0x4100
 
 START
 	CLAIM_RUNTIME_PAGE		; WIN2 is the caller's page until this runs
@@ -87,6 +92,7 @@ START
 	XOR	A
 	LD	(CANCELLED),A
 	LD	(PUT_MODE),A		; USER_ABORT may run before the parse
+	LD	(CTRL_PARKED),A		; TCP_SIDE_FRAME idle until the data phase
 	LD	(ACCUM_LEN),A		; preserve reply tails across READ_REPLY calls
 	LD	(ACCUM_LEN + 1),A
 	LD	A,NO_HANDLE		; ... and it inspects both of these
@@ -745,6 +751,8 @@ START
 	CALL	@TCP.SAVE_CTX
 	LD	HL,DATA_BACKUP
 	CALL	@TCP.RESTORE_CTX
+	LD	A,1
+	LD	(CTRL_PARKED),A		; control frames now go to TCP_SIDE_FRAME
 
 	; --- Data-channel transfer ---
 	; TPUT_START reads the clock through DSS_SYSTIME, so the ISA
@@ -827,11 +835,14 @@ START
 	CALL	@ISA.ISA_OPEN
 
 	; Restore control session.
+	XOR	A
+	LD	(CTRL_PARKED),A
 	LD	HL,CTRL_BACKUP
 	CALL	@TCP.RESTORE_CTX
 
-	; The control reply may have arrived while the data connection
-	; was active. Prompt for its retransmission with our current ACK.
+	; TCP_SIDE_FRAME has normally queued the reply in ACCUM_BUF and
+	; ACKed it already.  If it could not (it arrived before the data
+	; phase, or found no room), prompt for its retransmission.
 	CALL	@TCP.SEND_DUP_ACK
 	LD	A,(PUT_MODE)
 	OR	A
@@ -903,8 +914,14 @@ START
 	LD	BC,CMD_QUIT_LEN
 	CALL	SEND_CMD
 	CALL	READ_REPLY
-	JR	C,.QDONE
+	JR	C,.QDONE		; FIN came with the reply: RECV ACKed it
 	CALL	PRINT_REPLY
+	; The server closes right after "221".  Take its FIN (RECV ACKs it)
+	; so the FIN below acknowledges it too; otherwise the server resends
+	; its FIN for its whole retransmission budget and ends with a RST.
+	LD	HL,500
+	LD	(@TCP.RECV_TIMEOUT),HL
+	CALL	@TCP.RECV
 .QDONE
 
 	CALL	@TCP.CLOSE
@@ -961,6 +978,52 @@ BULK_FILL
 	LD	A,BULK_FILE_ERR
 	SCF
 	RET
+
+
+; ------------------------------------------------------
+; TCP_SIDE_FRAME: TCP.RECV hook (USE_TCP_SIDE_FRAME), called for every
+; frame that is not from the live session.  During the data phase the
+; control connection still receives: the server sends "226" once it has
+; closed the data socket, which for a file that fits its socket buffer is
+; long before we have read the data.  RECV used to drop that reply, so it
+; stayed unacknowledged for the rest of the transfer; a slow sink (a
+; floppy, ~18 s) let the server's retransmissions run out and macOS reset
+; the control connection.  Here an in-order control segment is queued in
+; ACCUM_BUF, where READ_REPLY finds it, and ACKed at once; RECV's own
+; paths ACK a FIN and re-ACK duplicates or out-of-order segments.
+;   In:  frame in RX_BUF, ISA window open (inside RECV).
+;   Out: the live (data) context unchanged.  Trashes AF, BC, DE, HL.
+; ------------------------------------------------------
+TCP_SIDE_FRAME
+	LD	A,(CTRL_PARKED)
+	OR	A
+	RET	Z
+	LD	DE,SIDE_SPILL
+	CALL	@TCP.SAVE_CTX
+	LD	HL,CTRL_BACKUP
+	CALL	@TCP.RESTORE_CTX
+	CALL	@TCP.IS_TCP_FROM_PEER
+	JR	NC,.BACK
+	LD	HL,0
+	LD	(TCP_RX_DATA_LEN),HL	; RECV publishes only accepted bytes
+	LD	A,(@TCP.RECV_UNACKED)	; the data session's delayed-ACK debt
+	PUSH	AF
+	LD	A,0x80			; scoped defer: the data ACK is ours below
+	LD	(@TCP.RECV_UNACKED),A
+	CALL	@TCP.RECV_FRAME
+	POP	AF
+	LD	(@TCP.RECV_UNACKED),A
+	CALL	APPEND_TO_ACCUM
+	JR	C,.BACK			; no room: drop it unACKed (RCV_NXT unsaved)
+	LD	HL,(TCP_RX_DATA_LEN)
+	LD	A,H
+	OR	L
+	CALL	NZ,@TCP.SEND_DUP_ACK
+	LD	DE,CTRL_BACKUP
+	CALL	@TCP.SAVE_CTX
+.BACK
+	LD	HL,SIDE_SPILL
+	JP	@TCP.RESTORE_CTX
 
 
 ; ------------------------------------------------------
@@ -2265,7 +2328,9 @@ RESUME_FLAG	EQU PROG_CNT + 1		; 1 (1 if -r was given)
 RESUME_OFFSET	EQU RESUME_FLAG + 1		; 4 (LE; local size at open, REST offset)
 CTRL_PORT	EQU RESUME_OFFSET + 4		; 2 (LE; control port, default 21)
 DOTS_FLAG	EQU CTRL_PORT + 2		; 1 (1 if -d was given)
-FTP_APP_BSS_END	EQU DOTS_FLAG + 1
+CTRL_PARKED	EQU DOTS_FLAG + 1		; 1 (1 while the data ctx is live)
+SIDE_SPILL	EQU CTRL_PARKED + 1		; TCP_CTX_SIZE (TCP_SIDE_FRAME)
+FTP_APP_BSS_END	EQU SIDE_SPILL + TCP_CTX_SIZE
 
 	ASSERT FTP_APP_BSS_END < RT_STACK_TOP - 0x0100
 

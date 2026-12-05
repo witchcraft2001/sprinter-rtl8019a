@@ -310,7 +310,8 @@ DSS EXE header conventions used in this project (locked, taken from the
   that runs out of room below the `0x7F80` ceiling can move its whole image
   one page down (`ORG 0x4000` for the header, `ORG 0x4100` for the code,
   `hdr_size` unchanged at `0x0100`) and gain 256 bytes. `TELNET.EXE` uses
-  that layout; the others keep `0x4100`/`0x4200` until they need it.
+  that layout (`0x3F00`/`0x4000`), and so does `FTP.EXE`
+  (`0x4000`/`0x4100`); the others keep `0x4100`/`0x4200` until they need it.
 
   **The header is not loaded into memory.** DSS reads the first `hdr_size`
   bytes of the file (the `DW` at header offset `0x004`) and loads what
@@ -321,7 +322,8 @@ DSS EXE header conventions used in this project (locked, taken from the
   that runs out of room below the `0x7F80` ceiling can move its whole image
   one page down (`ORG 0x4000` for the header, `ORG 0x4100` for the code,
   `hdr_size` unchanged at `0x0100`) and gain 256 bytes. `TELNET.EXE` uses
-  that layout; the others keep `0x4100`/`0x4200` until they need it.
+  that layout (`0x3F00`/`0x4000`), and so does `FTP.EXE`
+  (`0x4000`/`0x4100`); the others keep `0x4100`/`0x4200` until they need it.
 
   **Such a utility MUST claim WIN2 before it touches any BSS**, because
   DSS `EXEC` maps only the windows the image itself occupies, starting at
