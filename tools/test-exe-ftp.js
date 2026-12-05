@@ -216,6 +216,122 @@ for (const uploadReply of ['426 Connection closed; transfer aborted.', '']) {
   checkCleanupClaimedPage(r);
 }
 
+// ---- PUT sliding-window sender (TCP.BULK_SEND) ----------------------------
+// A real receiver delays the ACK of a lone segment (Linux 40 ms, Windows
+// 200 ms) and ACKs every second full segment at once.  The old stop-and-wait
+// upload paid that delay on every 536-byte segment (~10 KiB/s).  logicalMs
+// only advances while FTP idles in DELAY_1MS, so it is the time spent
+// waiting for the peer; the sender must keep it near zero.
+const realisticPeer = (extra = {}) =>
+  ({ uploadWindow: 65535, uploadDelayedAckMs: 40, uploadOoo: true, ...extra });
+const putRun = (name, file, ftp) => run(`192.168.7.1 PUT ${name}`, {
+  environment: { ...NET_ENV }, files: { [name]: file },
+  stepLimit: 900_000_000,
+  responders: { arp: arpToServer, ftp },
+});
+const putOk = (r, ftp, name, file) => {
+  assert.strictEqual(r.exitCode, 0, `${name}: upload must complete`);
+  assert.match(r.output, new RegExp(`Done\\. ${file.length} bytes sent\\.`));
+  assert.match(r.output, /RESULT OK/);
+  assert.ok(ftp.uploads?.[name]?.equals(file), `${name}: upload must be byte-identical`);
+  checkCleanupClaimedPage(r);
+};
+
+{ // Several full-sized segments in flight against a delayed-ACK receiver.
+  const file = payload(128 * 1024 + 333);
+  const ftp = realisticPeer();
+  const r = putRun('PIPE.BIN', file, ftp);
+  putOk(r, ftp, 'PIPE.BIN', file);
+  assert.strictEqual(ftp.stats.maxPayload, 1460, 'segments use the peer MSS');
+  assert.ok(ftp.stats.maxAhead > 2 * 1460, `flight ${ftp.stats.maxAhead} must exceed two segments`);
+  assert.ok(ftp.stats.maxAhead <= 6144, 'flight must stay within ring minus one chunk');
+  assert.ok(r.logicalMs < 400, `waited ${r.logicalMs} ms for ACKs (stop-and-wait: >10000)`);
+}
+
+{ // Windows-style 200 ms delayed ACK must not throttle the stream either.
+  const file = payload(64 * 1024);
+  const ftp = realisticPeer({ uploadDelayedAckMs: 200 });
+  const r = putRun('WIN.BIN', file, ftp);
+  putOk(r, ftp, 'WIN.BIN', file);
+  assert.ok(r.logicalMs < 600, `waited ${r.logicalMs} ms for ACKs`);
+}
+
+for (const uploadOoo of [true, false]) {
+  // One segment lost mid-stream: three duplicate ACKs must resend it (go-back
+  // from SND.UNA) without waiting for the 500 ms RTO, whether or not the
+  // receiver keeps the segments that followed the hole.
+  const file = payload(96 * 1024);
+  let dropped = 0;
+  const ftp = realisticPeer({
+    uploadOoo,
+    dropUpload(offset) { if (offset < 40000 || dropped) return false; dropped++; return true; },
+  });
+  const r = putRun('LOSS.BIN', file, ftp);
+  putOk(r, ftp, 'LOSS.BIN', file);
+  assert.strictEqual(dropped, 1);
+  assert.ok(r.logicalMs < 500, `fast retransmit expected, waited ${r.logicalMs} ms`);
+}
+
+{ // Repeated losses past the 32 KB offset (16-bit stream offsets wrap) and a
+  // lost FIN: every byte still arrives exactly once and the FIN is resent.
+  const file = payload(200 * 1024 + 7);
+  const lost = new Set([0, 33000, 65000, 70000, 140000]);
+  const ftp = realisticPeer({
+    dropFin: 1,
+    dropUpload(offset) { for (const o of lost) if (offset >= o) { lost.delete(o); return true; } return false; },
+  });
+  const r = putRun('MANY.BIN', file, ftp);
+  putOk(r, ftp, 'MANY.BIN', file);
+  assert.strictEqual(lost.size, 0, 'every planned loss must have happened');
+  assert.strictEqual(ftp.dropFin, 0, 'the FIN must have been resent');
+}
+
+{ // A server announcing MSS 536 gets 536-byte segments, still pipelined.
+  const file = payload(40 * 1024);
+  const ftp = realisticPeer({ mss: 536 });
+  const r = putRun('SMALL.BIN', file, ftp);
+  putOk(r, ftp, 'SMALL.BIN', file);
+  assert.strictEqual(ftp.stats.maxPayload, 536);
+  assert.ok(ftp.stats.maxAhead > 2 * 536);
+}
+
+{ // Zero window for 1.5 s: the sender stops, probes with an empty old-sequence
+  // segment (no octet consumed, so no hole), and resumes on the update.
+  const file = payload(48 * 1024);
+  const ftp = realisticPeer({ zeroWindowAt: 20000, zeroWindowMs: 1500 });
+  const r = putRun('ZERO.BIN', file, ftp);
+  putOk(r, ftp, 'ZERO.BIN', file);
+  assert.ok(ftp.stats.probes >= 1, 'a zero window must be probed');
+  assert.ok(r.logicalMs < 1500 + 400, `resume must follow the window update, waited ${r.logicalMs} ms`);
+}
+
+{ // A window that never reopens is bounded by the RTO budget, not a hang.
+  const file = payload(16 * 1024);
+  const ftp = realisticPeer({ zeroWindowAt: 4000, zeroWindowMs: 3_600_000 });
+  const r = putRun('SHUT.BIN', file, ftp);
+  assert.notStrictEqual(r.exitCode, 0);
+  assert.match(r.output, /data send failed, code 0x02/);
+  assert.match(r.output, /RESULT FAIL/);
+  assert.ok(r.logicalMs < 20000, `gave up after ${r.logicalMs} ms`);
+  checkCleanupClaimedPage(r);
+}
+
+{ // Esc during an upload is a clean user abort, not a network error.  The
+  // 60th key poll falls mid-stream (BULK_FILL polls once per 2 KB chunk).
+  const file = payload(64 * 1024);
+  const ftp = realisticPeer();
+  const r = run('192.168.7.1 PUT ESC.BIN', {
+    environment: { ...NET_ENV }, files: { 'ESC.BIN': file },
+    stepLimit: 900_000_000, key: 'escape', keyAtScan: 60,
+    responders: { arp: arpToServer, ftp },
+  });
+  assert.strictEqual(r.exitCode, 7, 'Esc must exit with the cancel status');
+  assert.match(r.output, /Aborted by user/);
+  assert.doesNotMatch(r.output, /RESULT OK|code 0x/);
+  assert.ok(ftp.stats.dataSegments > 0 && !ftp.uploads, 'abort must land mid-upload');
+  checkCleanupClaimedPage(r);
+}
+
 { // A non-default control port must be carried through to the SYN.
   const file = payload(512);
   const r = run('192.168.7.1:2121 P.BIN -y', {

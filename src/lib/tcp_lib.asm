@@ -67,6 +67,25 @@
 	INCLUDE "coldctx.inc"
 	ENDIF
 
+; TCP_ZERO_COPY: data segments carry only their 54-byte header in TX_BUF;
+; the payload streams from the caller's buffer through RTL.SEND_FRAME_SG.
+; The UNET DLL always works this way; an EXE opts in with USE_TCP_BULK_SEND
+; (it must also DEFINE USE_RTL_SEND_FRAME_SG before including rtl8019.asm).
+	IFDEF	UNET_DLL
+	DEFINE	TCP_ZERO_COPY
+	ENDIF
+	IFDEF	USE_TCP_BULK_SEND
+	IFNDEF	USE_TCP_RELIABLE_SEND
+	ASSERT	0, "USE_TCP_BULK_SEND requires USE_TCP_RELIABLE_SEND"
+	ENDIF
+	IFNDEF	USE_RTL_SEND_FRAME_SG
+	ASSERT	0, "USE_TCP_BULK_SEND requires USE_RTL_SEND_FRAME_SG"
+	ENDIF
+	IFNDEF	TCP_ZERO_COPY
+	DEFINE	TCP_ZERO_COPY
+	ENDIF
+	ENDIF
+
 	MODULE TCP
 
 	IFDEF	USE_TCP
@@ -101,6 +120,7 @@ CLOSE_ACK_TIMEOUT_MS	EQU 500
 ACK_WAIT_IDLE		EQU 0
 ACK_WAIT_ACTIVE		EQU 1
 ACK_WAIT_RX_PENDING	EQU 2
+ACK_WAIT_ANY		EQU 3	; BULK_SEND: RECV returns every in-sequence ACK
 
 ; Receive geometry. Direct clients own their receive buffer for the whole
 ; connection, so a full Ethernet MSS reduces per-frame DMA/poll/ACK work.
@@ -446,6 +466,9 @@ OPEN
 	IFDEF	USE_TCP_RX_TUNE
 	CALL	TUNE_INIT_EDGE
 	ENDIF
+	IFDEF	USE_TCP_BULK_SEND
+	CALL	BULK_NOTE_SYNACK	; peer MSS + window for BULK_SEND
+	ENDIF
 
 	; Build & send pure ACK to complete the handshake.
 	IFDEF	UNET_DLL
@@ -525,6 +548,36 @@ XMIT_TX_BUF
 	LD	HL,@MAIN.TX_BUF
 	LD	BC,(TCP_TX_LEN)
 	JP	@RTL.SEND_FRAME
+
+	IFDEF	USE_TCP_BULK_SEND
+; ------------------------------------------------------
+; XMIT_DATA: transmit the data segment BUILD_DATA just prepared -- the
+; header in TX_BUF, the payload at SEND.SAVE_DATA/SAVE_LEN.  The EXE
+; SEND_FRAME_SG needs header + payload >= 60 bytes; a 1..5-byte payload is
+; appended behind the header instead, where SEND_FRAME pads it.
+; CF/A are RTL.SEND_FRAME's.
+; ------------------------------------------------------
+XMIT_DATA
+	LD	HL,(SEND.SAVE_DATA)
+	LD	BC,(SEND.SAVE_LEN)
+	LD	A,B
+	OR	A
+	JR	NZ,.SG
+	LD	A,C
+	CP	60 - 54
+	JR	NC,.SG
+	OR	A
+	JR	Z,XMIT_TX_BUF
+	LD	DE,@MAIN.TX_BUF + 54
+	LDIR
+	JR	XMIT_TX_BUF
+.SG
+	LD	(@RTL.TX_PAY_PTR),HL
+	LD	(@RTL.TX_PAY_LEN),BC
+	LD	HL,@MAIN.TX_BUF
+	LD	BC,54
+	JP	@RTL.SEND_FRAME_SG
+	ENDIF
 
 ; ------------------------------------------------------
 ; COMMIT_RX: release the NIC ring slot holding the frame just read or
@@ -1080,7 +1133,7 @@ WRITE_IP_CSUM
 ; ------------------------------------------------------
 WRITE_TCP_CSUM
 	; Sum pseudo-header + TCP segment.
-	IFDEF	UNET_DLL
+	IFDEF	TCP_ZERO_COPY
 	CALL	CSUM_PSEUDO
 	ELSE
 	LD	HL,0
@@ -1129,7 +1182,7 @@ WRITE_TCP_CSUM
 	INC	BC
 .EVEN
 	CALL	CSUM_ACCUM_BE
-	IFDEF	UNET_DLL
+	IFDEF	TCP_ZERO_COPY
 CSUM_STORE
 	ENDIF
 	; 1's complement.
@@ -1146,10 +1199,10 @@ CSUM_STORE
 	LD	(@MAIN.TX_BUF + 14 + IP_HDR_LEN + 17),A
 	RET
 
-	IFDEF	UNET_DLL
+	IFDEF	TCP_ZERO_COPY
 ; ------------------------------------------------------
 ; WRITE_TCP_CSUM_DATA_SG: zero-copy counterpart to WRITE_TCP_CSUM,
-; used ONLY by BUILD_DATA (UNET_DLL build).  BUILD_SYN/ACK/FIN build
+; used ONLY by BUILD_DATA (TCP_ZERO_COPY builds).  BUILD_SYN/ACK/FIN build
 ; their whole (payload-free) segment contiguously in TX_BUF and keep
 ; using plain WRITE_TCP_CSUM above unchanged; only a DATA segment has
 ; a payload living outside TX_BUF (SEND.SAVE_DATA/SAVE_LEN, set by
@@ -1828,7 +1881,11 @@ SEND
 	LD	BC,54
 	CALL	@RTL.SEND_FRAME_SG
 	ELSE
+	IFDEF	TCP_ZERO_COPY
+	CALL	XMIT_DATA
+	ELSE
 	CALL	XMIT_TX_BUF
+	ENDIF
 	ENDIF
 	JR	NC,.WAIT_ACK
 	; A transmit failure proves nothing about EARLIER attempts of this
@@ -2407,6 +2464,24 @@ RECV
 .OOO_PRUNE
 	CALL	@TCP_OOO.PRUNE
 .OOO_PRUNED
+	ENDIF
+	IFDEF	USE_TCP_BULK_SEND
+	; BULK_SEND counts duplicate ACKs and tracks the window, so it needs
+	; every pure ACK back -- and an ACK of a pure ACK is never due.
+	LD	A,(TCP_ACK_WAIT_STATE)
+	CP	ACK_WAIT_ANY
+	JR	NZ,.NOT_BULK
+	LD	HL,(TCP_RX_DATA_LEN)
+	LD	A,H
+	OR	L
+	JR	NZ,.NOT_BULK
+	LD	A,(.FLAGS)
+	AND	TF_FIN
+	JR	NZ,.NOT_BULK
+	LD	B,A
+	LD	C,A			; HL = BC = 0, CF = 0
+	RET
+.NOT_BULK
 	ENDIF
 	IFDEF	UNET_DLL
 	LD	HL,(.SEG_LEN)
@@ -2998,14 +3073,14 @@ BUILD_DATA
 	; TX_BUF holds the 20-byte TCP header only, so there is nothing
 	; to LDIR, and the checksum is summed over the two regions
 	; separately by WRITE_TCP_CSUM_DATA_SG below.
-	IFNDEF	UNET_DLL
+	IFNDEF	TCP_ZERO_COPY
 	LD	HL,(SEND.SAVE_DATA)
 	LD	BC,(SEND.SAVE_LEN)
 	LDIR
 	ENDIF
 	; Checksums.
 	CALL	WRITE_IP_CSUM
-	IFDEF	UNET_DLL
+	IFDEF	TCP_ZERO_COPY
 	CALL	WRITE_TCP_CSUM_DATA_SG
 	ELSE
 	CALL	WRITE_TCP_CSUM
@@ -3121,6 +3196,10 @@ BUILD_FIN
 	LD	(TCP_TX_LEN),HL
 	RET
 
+	ENDIF
+
+	IFDEF	USE_TCP_BULK_SEND
+	INCLUDE "tcp_bulk.asm"
 	ENDIF
 
 	ENDIF

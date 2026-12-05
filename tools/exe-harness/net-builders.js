@@ -716,27 +716,101 @@ function respondFtp(frame, card, ftp) {
   if (!session.control) {
     // STOR data connection: retain each in-sequence byte and cumulatively ACK
     // it. Duplicate TCP segments are ACKed again without duplicating data.
+    // Opt-in receiver realism (defaults keep the original lock-step peer):
+    //   uploadWindow        window advertised in upload ACKs (default 2680)
+    //   uploadDelayedAckMs  ACK at once only after two full segments, a gap
+    //                       or a FIN; otherwise after this delay (Linux-like)
+    //   uploadOoo           keep out-of-order segments, ACK the hole at once
+    //   zeroWindowAt/Ms     after this many accepted bytes advertise window 0
+    //                       (dropping payload) for zeroWindowMs, then reopen
+    //   dropFin             number of in-sequence FINs to lose
+    // ftp.stats records what the sender put on the wire.
     if (ftp._storIssued) {
-      if (seg.payload.length && seg.seq === session.clientNext) {
+      const st = ftp.stats = ftp.stats ||
+        { dataSegments: 0, maxPayload: 0, maxAhead: 0, acks: 0, closedWindowSegments: 0 };
+      session.lastAck = session.lastAck ?? session.clientNext;
+      const window = () => (session.windowClosed ? 0 : (ftp.uploadWindow ?? 2680));
+      const sendAck = (delay) => {
+        session.unacked = 0;
+        session.lastAck = session.clientNext;
+        st.acks++;
+        const ack = buildTcpSegment(session, {
+          flags: TF_ACK, seq: session.serverSeq, ack: session.clientNext, window: window(),
+        });
+        card.generated.push(ack);
+        card.schedule(delay, ack);
+      };
+      const accept = (bytes) => {
+        session.uploadChunks = session.uploadChunks || [];
+        session.uploadChunks.push(Buffer.from(bytes));
+        session.uploadBytes = (session.uploadBytes ?? 0) + bytes.length;
+        session.clientNext = (session.clientNext + bytes.length) >>> 0;
+      };
+      let immediate = false;
+      if (seg.payload.length) {
+        st.dataSegments++;
+        st.maxPayload = Math.max(st.maxPayload, seg.payload.length);
+        st.maxAhead = Math.max(st.maxAhead, (seg.seq + seg.payload.length - session.lastAck) | 0);
+      }
+      if (seg.payload.length && session.windowClosed) {
+        st.closedWindowSegments++;
+        immediate = true;			// zero window: drop, re-advertise 0
+      } else if (seg.payload.length && seg.seq === session.clientNext) {
         const offset = session.uploadBytes ?? 0;
         if (ftp.dropUpload?.(offset)) return;
-        session.uploadChunks = session.uploadChunks || [];
-        session.uploadChunks.push(Buffer.from(seg.payload));
-        session.uploadBytes = offset + seg.payload.length;
-        session.clientNext = (session.clientNext + seg.payload.length) >>> 0;
+        accept(seg.payload);
+        if (ftp.uploadOoo && session.ooo) {
+          for (let again = true; again;) {
+            again = false;
+            for (const [seq, bytes] of session.ooo) {
+              const skip = (session.clientNext - seq) | 0;
+              if (skip >= 0) {
+                session.ooo.delete(seq);
+                if (skip < bytes.length) { accept(bytes.subarray(skip)); again = true; }
+                immediate = true;		// a filled hole is ACKed at once
+              }
+            }
+          }
+        }
+        if (ftp.zeroWindowAt !== undefined && !session.zeroDone &&
+            session.uploadBytes >= ftp.zeroWindowAt) {
+          session.zeroDone = true;
+          session.windowClosed = true;
+          immediate = true;
+          card.scheduleCallback(ftp.zeroWindowMs ?? 1000, () => {
+            session.windowClosed = false;
+            sendAck(1);				// window update
+          });
+        }
+      } else if (seg.payload.length) {
+        if (ftp.uploadOoo && ((seg.seq - session.clientNext) | 0) > 0) {
+          session.ooo = session.ooo || new Map();
+          session.ooo.set(seg.seq, Buffer.from(seg.payload));
+        }
+        immediate = true;			// duplicate or hole: ACK at once
+      }
+      if (!seg.payload.length && !(seg.flags & TF_FIN) && ((seg.seq - session.clientNext) | 0) < 0) {
+        st.probes = (st.probes ?? 0) + 1;	// old-sequence probe: RFC 793 ACKs it
+        sendAck(1);
+        return;
       }
       const acceptedFin = (seg.flags & TF_FIN) && seg.seq === session.clientNext;
+      if (acceptedFin && ftp.dropFin > 0) { ftp.dropFin--; return; }	// FIN lost on the wire
       if (seg.payload.length || (seg.flags & TF_FIN)) {
         if (acceptedFin) {
           session.clientNext = (session.clientNext + 1) >>> 0;
           ftp.uploads = ftp.uploads || {};
           ftp.uploads[ftp._storName] = Buffer.concat(session.uploadChunks || []);
         }
-        const ack = buildTcpSegment(session, {
-          flags: TF_ACK, seq: session.serverSeq, ack: session.clientNext,
-        });
-        card.generated.push(ack);
-        card.schedule(ftp.dataAckDelayMs ?? 1, ack);
+        if (!ftp.uploadDelayedAckMs || immediate || acceptedFin) {
+          sendAck(ftp.dataAckDelayMs ?? 1);
+        } else {
+          session.unacked = (session.unacked ?? 0) + seg.payload.length;
+          if (session.unacked >= 2 * 1460) sendAck(ftp.dataAckDelayMs ?? 1);
+          else card.scheduleCallback(ftp.uploadDelayedAckMs, () => {
+            if (session.lastAck !== session.clientNext) sendAck(1);
+          });
+        }
       }
       if (acceptedFin && !ftp._sent226) {
         ftp._sent226 = true;

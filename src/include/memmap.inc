@@ -499,6 +499,35 @@ FILE_FH_SCRATCH		EQU 0xAD04	; 1 byte
 ; I/O error.  Cleared at every OPEN_OUTPUT_ORC entry.
 FILE_CANCELLED		EQU 0xAD05	; 1 byte
 
+; tcp_bulk.asm (USE_TCP_BULK_SEND, EXE builds only): sliding-window
+; sender state.  Outside the swapped TCP context on purpose: WIN/MSS
+; describe the most recently opened connection, the rest one BULK_SEND
+; call.  Stream offsets are host-order 16-bit values.
+TCP_BULK_BSS_BASE	EQU 0xAD10
+TCP_BULK_UNA32		EQU TCP_BULK_BSS_BASE + 0x00	; 4 bytes BE: SND.UNA
+TCP_BULK_ISS		EQU TCP_BULK_BSS_BASE + 0x04	; 2: low 16 bits of seq at offset 0
+; +0x06..+0x13 are cleared together at BULK_SEND entry (BULK_ZERO_LEN).
+TCP_BULK_UNA		EQU TCP_BULK_BSS_BASE + 0x06	; 2: oldest unacknowledged offset
+TCP_BULK_NXT		EQU TCP_BULK_BSS_BASE + 0x08	; 2: next offset to transmit
+TCP_BULK_MAX		EQU TCP_BULK_BSS_BASE + 0x0A	; 2: highest offset transmitted
+TCP_BULK_FILL		EQU TCP_BULK_BSS_BASE + 0x0C	; 2: end of producer data in ring
+TCP_BULK_END		EQU TCP_BULK_BSS_BASE + 0x0E	; 2: FILL + FIN once EOF is seen
+TCP_BULK_RECOVER	EQU TCP_BULK_BSS_BASE + 0x10	; 2: MAX when recovery began
+TCP_BULK_DUPACKS	EQU TCP_BULK_BSS_BASE + 0x12	; 1
+TCP_BULK_EOF		EQU TCP_BULK_BSS_BASE + 0x13	; 1
+TCP_BULK_FIN		EQU TCP_BULK_BSS_BASE + 0x14	; 1: caller asked for FIN
+TCP_BULK_RETRY		EQU TCP_BULK_BSS_BASE + 0x15	; 1
+TCP_BULK_WIN		EQU TCP_BULK_BSS_BASE + 0x16	; 2: peer window (host order)
+TCP_BULK_MSS		EQU TCP_BULK_BSS_BASE + 0x18	; 2: peer MSS (host order)
+TCP_BULK_RTO		EQU TCP_BULK_BSS_BASE + 0x1A	; 2: ms
+TCP_BULK_RTO_LEFT	EQU TCP_BULK_BSS_BASE + 0x1C	; 2: ms
+TCP_BULK_QUANTUM	EQU TCP_BULK_BSS_BASE + 0x1E	; 2: last RECV budget
+TCP_BULK_LEN		EQU TCP_BULK_BSS_BASE + 0x20	; 2: segment being built
+TCP_BULK_ACK		EQU TCP_BULK_BSS_BASE + 0x22	; 2: ACK as a stream offset
+TCP_BULK_BSS_SIZE	EQU 0x24
+	ASSERT TCP_BULK_BSS_BASE >= FILE_CANCELLED + 1
+	ASSERT TCP_BULK_BSS_BASE + TCP_BULK_BSS_SIZE <= 0xAE00
+
 ; ----- Per-app private BSS (0xB000+) ---------------------
 
 ; tcp_ooo.asm: the DLOOO3-only two-slot out-of-order TCP receive queue.

@@ -24,6 +24,7 @@ EXE_VERSION		EQU 1
 	DEFINE USE_UTIL_EXIT_NO_NIC
 	DEFINE USE_RTL_INIT_NORMAL
 	DEFINE USE_RTL_SEND_FRAME
+	DEFINE USE_RTL_SEND_FRAME_SG
 	DEFINE USE_RTL_WAIT_PTX
 	DEFINE USE_RTL_RING_HAS_PACKET
 	DEFINE USE_RTL_READ_PACKET
@@ -34,6 +35,7 @@ EXE_VERSION		EQU 1
 	DEFINE USE_RESOLVE
 	DEFINE USE_TCP
 	DEFINE USE_TCP_RELIABLE_SEND
+	DEFINE USE_TCP_BULK_SEND
 	DEFINE USE_FILE
 	DEFINE USE_UTIL_PRINT_DEC_32
 	DEFINE USE_UTIL_TPUT
@@ -911,77 +913,54 @@ START
 
 
 ; --------------------------------------------------------------------
-; PUT (STOR) reads one file block at a time. TCP.SEND waits for
-; each slice's cumulative ACK and resends it at the same sequence
-; number if necessary. Count the slice after it is acknowledged.
+; PUT (STOR): TCP.BULK_SEND streams the file through FTP_DATA_BUF as a
+; ring with several segments in flight, resending what the server did not
+; acknowledge, and ends the stream with an acknowledged FIN.  BULK_FILL
+; below supplies the file in BULK_CHUNK reads and counts BODY_TOTAL.
 ; --------------------------------------------------------------------
 .PUT_DATA_LOOP
-	; Fill FTP_DATA_BUF (ISA closed for the DSS call).
+	LD	A,1			; finish with FIN
+	CALL	@TCP.BULK_SEND
+	JP	NC,.DATA_TRANSFER_DONE
+	LD	A,(TCP_LAST_FAIL)
+	CP	BULK_FILE_ERR
+	JP	Z,FILE_FAIL
+	JP	DATA_RX_FAIL
+
+
+; ------------------------------------------------------
+; BULK_FILL: TCP.BULK_SEND producer for PUT.
+;   In:  HL = ring destination, DE = bytes wanted; ISA window open.
+;   Out: DE = bytes read (0 = EOF), window open; CF=1 abort with
+;        A = BULK_FILE_ERR (DSS read error) or F_CANCEL (Esc/Ctrl+C).
+; Every call is also the upload's breathing point: the window closes
+; for the DSS read, the progress line and the key poll.
+; ------------------------------------------------------
+BULK_FILL
 	CALL	@ISA.ISA_CLOSE
-	LD	HL,FTP_DATA_BUF
-	LD	DE,FTP_DATA_BUF_SIZE
 	LD	A,(OUT_FH)
 	LD	C,DSS_READ_FILE
 	RST	DSS
-	JP	C,FILE_FAIL
-	LD	A,D
-	OR	E
-	JR	NZ,.PUT_BLOCK_READY
-	CALL	@ISA.ISA_OPEN
-	JP	.DATA_TRANSFER_DONE	; EOF -- nothing left to send
-.PUT_BLOCK_READY
-	LD	(PUT_BLK_LEFT),DE
-	LD	HL,FTP_DATA_BUF
-	LD	(PUT_BLK_PTR),HL
-	; Progress per 8 KB block (ISA still closed here); the final
-	; repaint is forced at close so X ends equal to Y.
-	CALL	PROGRESS_TICK
-	CALL	@ISA.ISA_OPEN
-.PUT_SLICE_LOOP
-	; Slice length = min(FTP_PUT_CHUNK, PUT_BLK_LEFT).
-	LD	HL,(PUT_BLK_LEFT)
-	LD	A,H
-	OR	L
-	JP	Z,.PUT_DATA_LOOP	; block drained -> refill
-	LD	BC,FTP_PUT_CHUNK
-	OR	A
-	SBC	HL,BC
-	JR	NC,.PUT_LEN_OK
-	ADD	HL,BC			; short tail: send what is left
-	LD	B,H
-	LD	C,L
-	LD	HL,0
-.PUT_LEN_OK
-	LD	(PUT_BLK_LEFT),HL
-
-	; Send the slice.  TCP.SEND wants HL=ptr, BC=length.
-	LD	HL,(PUT_BLK_PTR)
-	PUSH	BC
-	PUSH	HL
-	CALL	@TCP.SEND
-	POP	HL
-	POP	BC
-	JP	C,DATA_RX_FAIL
-	ADD	HL,BC
-	LD	(PUT_BLK_PTR),HL
-
-	; BODY_TOTAL += bytes sent.
+	JR	C,.IO_ERR
+	PUSH	DE
 	LD	HL,(BODY_TOTAL_LO)
-	ADD	HL,BC
+	ADD	HL,DE
 	LD	(BODY_TOTAL_LO),HL
-	JR	NC,.PUT_NOC
+	JR	NC,.NO_CARRY
 	LD	HL,(BODY_TOTAL_HI)
 	INC	HL
 	LD	(BODY_TOTAL_HI),HL
-.PUT_NOC
-	; Breathe every slice: close the ISA window (lets a pending
-	; 50 Hz IRQ through -- it would otherwise stay masked for a
-	; whole 8 KB block) and poll Esc/Ctrl+C, without any delay.
-	; RECV no longer key-polls in drain mode (timeout consumed
-	; before the tick), so also check for cancellation between slices.
-	CALL	BREATHE_AND_CHECK_KEY
-	JP	C,USER_ABORT
-	JP	.PUT_SLICE_LOOP
+.NO_CARRY
+	CALL	PROGRESS_TICK		; repaints every 4th chunk (8 KB)
+	CALL	BREATHE_AND_CHECK_KEY	; reopens the window
+	POP	DE
+	LD	A,@TCP.F_CANCEL
+	RET
+.IO_ERR
+	CALL	@ISA.ISA_OPEN
+	LD	A,BULK_FILE_ERR
+	SCF
+	RET
 
 
 ; ------------------------------------------------------
@@ -2280,9 +2259,7 @@ NLST_MODE	EQU LIST_MODE + 1		; 1 (1 if -n was given)
 PUT_MODE	EQU NLST_MODE + 1		; 1 (1 if "PUT" verb was given)
 HAS_OVR_O	EQU PUT_MODE + 1		; 1 (1 if -o was given)
 OVR_O_PTR	EQU HAS_OVR_O + 1		; 2 (-> argv when HAS_OVR_O=1)
-PUT_BLK_PTR	EQU OVR_O_PTR + 2		; 2 (PUT: next unsent byte in block)
-PUT_BLK_LEFT	EQU PUT_BLK_PTR + 2		; 2 (PUT: unsent bytes left in block)
-EXPECTED_LEN	EQU PUT_BLK_LEFT + 2		; 4 (LE; total for "X / Y", 0 = unknown)
+EXPECTED_LEN	EQU OVR_O_PTR + 2		; 4 (LE; total for "X / Y", 0 = unknown)
 PROG_CNT	EQU EXPECTED_LEN + 4		; 1 (progress repaint decimator)
 RESUME_FLAG	EQU PROG_CNT + 1		; 1 (1 if -r was given)
 RESUME_OFFSET	EQU RESUME_FLAG + 1		; 4 (LE; local size at open, REST offset)
@@ -2294,7 +2271,12 @@ FTP_APP_BSS_END	EQU DOTS_FLAG + 1
 
 NO_HANDLE	EQU 0xFF
 FTP_DATA_BUF_SIZE EQU 8192		; full 8 KB DSS file-I/O block
-FTP_PUT_CHUNK	  EQU 536		; one reliable outbound chunk per STOR send
+; PUT ring geometry for TCP.BULK_SEND: FTP_DATA_BUF is the ring, read in
+; 2 KB chunks, so up to 6 KB (four 1460-byte segments) can be in flight.
+BULK_RING	EQU FTP_DATA_BUF
+BULK_RING_SIZE	EQU FTP_DATA_BUF_SIZE
+BULK_CHUNK	EQU 2048
+BULK_FILE_ERR	EQU 0x80		; TCP_LAST_FAIL value for a DSS read error
 
 
 MSG_BANNER	DB "RTL8019AS FTP v",PACKAGE_VERSION,0

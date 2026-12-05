@@ -1607,6 +1607,11 @@ TX_LAST_TPSR	EQU RTL_TX_LAST_TPSR
 TX_HDR_LEN	EQU RTL_TX_HDR_LEN
 TX_PAY_PTR	EQU RTL_TX_PAY_PTR
 TX_PAY_LEN	EQU RTL_TX_PAY_LEN
+	ELSE
+	IFDEF	USE_RTL_SEND_FRAME_SG
+TX_PAY_PTR	EQU RTL_TX_PAY_PTR
+TX_PAY_LEN	EQU RTL_TX_PAY_LEN
+	ENDIF
 	ENDIF
 
 ; ------------------------------------------------------
@@ -1973,7 +1978,31 @@ SEND_FRAME_SG
 	LD	(TX_LAST_STAGE),A
 	JP	WAIT_PTX
 	ELSE
+	IFDEF	USE_RTL_SEND_FRAME_SG
+; ------------------------------------------------------
+; SEND_FRAME_SG (EXE builds, USE_RTL_SEND_FRAME_SG): transmit a header
+; region (HL = buffer, BC = length) followed by a payload region
+; (TX_PAY_PTR/TX_PAY_LEN, set by the caller first) without copying the
+; payload.  Two remote-DMA bursts fill consecutive packet RAM.  Unlike
+; the DLL variant there is no virtual padding: the caller guarantees
+; header + payload >= 60 bytes and header >= TX_VERIFY_PREFIX bytes, so
+; the read-back verify covers only the header buffer.
+;   Out: as SEND_FRAME.
+; ------------------------------------------------------
+SEND_FRAME_SG
+	LD	(TX_SOURCE_PTR),HL
+	LD	HL,(TX_PAY_LEN)
+	ADD	HL,BC
+	LD	B,H
+	LD	C,L
+	JR	SEND_FRAME.LEN_OK
+	ENDIF
 SEND_FRAME
+	IFDEF	USE_RTL_SEND_FRAME_SG
+	XOR	A
+	LD	(TX_PAY_LEN),A		; plain frame: no payload region
+	LD	(TX_PAY_LEN+1),A
+	ENDIF
 	LD	(TX_SOURCE_PTR),HL
 	; Enforce the Ethernet minimum payload (60 bytes without FCS).
 	; The DP8390 transmits exactly TBCR bytes -- it never pads --
@@ -2059,8 +2088,38 @@ SEND_FRAME
 	LD	D,A
 	LD	E,0
 	LD	BC,(TX_LENGTH)
+	IFDEF	USE_RTL_SEND_FRAME_SG
+	; Header burst = TX_LENGTH - TX_PAY_LEN; then the payload burst
+	; continues at the next packet-RAM address.
+	PUSH	HL
+	LD	HL,(TX_PAY_LEN)
+	LD	A,C
+	SUB	L
+	LD	C,A
+	LD	A,B
+	SBC	A,H
+	LD	B,A
+	POP	HL
+	PUSH	BC
+	CALL	DMA_WRITE
+	POP	HL			; HL = header length (flags kept)
+	JR	C,.DMA_ERROR
+	LD	BC,(TX_PAY_LEN)
+	LD	A,B
+	OR	C
+	JR	Z,.PAYLOAD_DONE
+	LD	A,(RTL_TPSR_PAGE)
+	ADD	A,H
+	LD	D,A
+	LD	E,L
+	LD	HL,(TX_PAY_PTR)
 	CALL	DMA_WRITE
 	JR	C,.DMA_ERROR
+.PAYLOAD_DONE
+	ELSE
+	CALL	DMA_WRITE
+	JR	C,.DMA_ERROR
+	ENDIF
 	; A successful RDC only proves that the byte count reached zero.
 	; Read back the protocol/header prefix before TXP so a marginal ISA
 	; write cannot silently turn into PTX=success for a malformed frame.

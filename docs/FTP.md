@@ -144,6 +144,35 @@ RESULT OK
 Listing data is streamed straight to the console (no local file
 is opened); progress dots are not emitted.
 
+## How an upload is sent
+
+`PUT` keeps several segments in flight instead of waiting for each one
+to be acknowledged.  A server delays the ACK of a lone segment (40 ms on
+Linux, up to 200 ms on Windows), so the old one-segment-at-a-time upload
+spent most of its time waiting and topped out around 10 KB/s whatever the
+card could do.  Now:
+
+- Segments are as large as the server's MSS allows (1460 bytes on
+  Ethernet, 536 if the server announces nothing).
+- The file is read in 2 KB chunks into an 8 KB ring; up to 6 KB (four
+  full segments) are unacknowledged at once, never more than the server's
+  window.  Two full segments make the server ACK at once.
+- Nothing in the ring is reused until the server has acknowledged it, so
+  any lost segment is resent from the ring: after three duplicate ACKs
+  (fast retransmit, no pause) or after a timeout of 0.5 s that doubles up
+  to 4 s.
+- A server that closes its window (zero window) is probed until it
+  reopens it.
+- The end of the file is marked with a FIN, and the FIN is resent if it
+  is lost.
+
+The upload fails with `[E] data send failed, code 0x02` only after six
+timeouts in a row with no progress (about 15 s of silence).  It then
+prints the same `ovw`/`tx` counters and register dump as a failed
+download.  `tx` non-zero means the card itself failed to transmit frames.
+The upload counts as done only when the server answers `226` or `250`
+on the control connection.
+
 ## If a transfer stalls and restarts repeatedly
 
 This TCP implementation keeps no out-of-order queue: a segment arriving
