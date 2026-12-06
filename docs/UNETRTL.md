@@ -107,7 +107,7 @@ LISTEN | ASYNCSEND`, ABI `0x0100`.
 
 | Capability   | State | Note |
 |--------------|-------|------|
-| `TCP`        | yes   | channels 0 and 1; receive MSS 536, outbound `SEND` chunks 536 bytes |
+| `TCP`        | yes   | channels 0 and 1; receive MSS 536; `SEND` segments follow the peer's MSS (64..1460), up to four in flight |
 | `UDP`        | yes   | connected UDP, payload up to the standard 1472-byte MTU |
 | `RESOLVE`    | yes   | software DNS; `NERR_NOTSUP` only if `NETINIT` could not reload the DLL's own file (see below) |
 | `PING`       | yes   | software ICMP echo |
@@ -163,7 +163,10 @@ which card it got.  None of them changes the calling convention.
 
   `st` is the operation that failed, `nerr` the status returned,
   `tcp` and `res` the TCP and resolver failure codes, and `tx` the
-  transmit stage plus ISR/TSR/CR.  The values are captured at the
+  transmit stage plus ISR/TSR/CR.  `res` is `01` bad argument, `02` no
+  `NET_DNS1`, `03` off-subnet host and no gateway, `04` ARP timeout,
+  `05` DNS timeout, `06` bad DNS reply, `07` cancelled, `08` PING
+  timeout, `09` PING echo not transmitted.  The values are captured at the
   moment of failure, so `LASTERR` never reports a chip that has since
   recovered.  Since 0.3.8 that is true of the whole line: every error
   return formats it there and then, and later calls -- successful ones
@@ -183,8 +186,10 @@ which card it got.  None of them changes the calling convention.
 
 ## Bounded TCP retransmission
 
-Since 0.4.2, TCP SEND respects the peer's advertised window as well as the
-536-byte outbound MSS. Partial ACKs move the next transmission to the first
+Since 0.4.9, one TCP SEND call puts the whole buffer on the wire as a window
+of segments (see "Windowed SEND and direct receive (0.4.9)" below). Before
+that it sent 536-byte chunks one at a time. SEND respects the peer's
+advertised window. Partial ACKs move the next transmission to the first
 unconfirmed byte. `DE` always counts the confirmed prefix of the original
 call, from zero through the requested length, including across `NERR_AGAIN`.
 Window advertisements use per-channel SND.WL1/WL2 freshness checks and
@@ -192,7 +197,9 @@ modulo-32 sequence arithmetic. Acceptable empty ACKs create no ACK reply or
 receive-ACK debt; data, FIN, duplicates and probes still receive ACKs.
 
 A missing segment or ACK permits four transmissions with approximately one
-second of polling per attempt. Exhaustion returns `NERR_SEND`; NIC transmit
+second of polling per attempt; on a timeout everything unacknowledged is sent
+again from the first unconfirmed byte (go-back-N), and any progress restarts
+the count. Exhaustion returns `NERR_SEND`; NIC transmit
 failure returns `NERR_HW`, and cancellation returns `NERR_CANCEL`.
 
 A closed peer window instead starts persist: one-byte probes after roughly
@@ -242,8 +249,14 @@ closed, has STATUS=0, just like a free slot; CONNECT and LISTEN on it return
 `NERR_STATE` until CLOSE. Do not use STATUS alone to decide that such a
 slot can be reused.
 
-Since 0.3.8, a peer FIN that arrives during that ACK wait **and leaves the
-current chunk unacknowledged** is reported as `NERR_CLOSED`, not `NERR_SEND`.
+Since 0.3.8, a peer FIN that arrives during that ACK wait **and leaves sent
+data unacknowledged** is reported as `NERR_CLOSED`, not `NERR_SEND`.
+Since 0.4.9 the FIN does not end SEND at once: nothing new is sent while
+anything sent is unacknowledged, and the call ends with `NERR_CLOSED` when
+that data times out (about one second, without retransmitting it). A
+half-closing peer that still acknowledges the data lets SEND go on, as
+below. New data is held back because a closed socket answers it with RST,
+and RST discards the response that came with the FIN.
 A server may answer before it has consumed the body it is still being sent --
 an HTTP `4xx` refusing a WebDAV `PUT`, for example -- and then close.  Those
 response bytes are already saved by the receive sink, so `SEND` only names
@@ -254,9 +267,9 @@ SEND also marks the stream aborted: subsequent SENDs return `NERR_CLOSED`,
 `DE=0`, without reusing the unacknowledged sequence range. STATUS clears
 CONN; CLOSE/NETDONE releases or rearms the channel after sending abort resets.
 
-A FIN whose ACK *does* cover the whole chunk is not an error at all: that
-`SEND` succeeds with its full length, the remaining chunks of the same call
-are still sent to the half-closed peer, including across `NERR_AGAIN` resumes.
+A FIN whose ACK *does* cover everything sent is not an error at all: that
+`SEND` succeeds with its full length, the rest of the same call is still
+sent to the half-closed peer, including across `NERR_AGAIN` resumes.
 Further SENDs are allowed while that peer can still read. STATUS retains
 `UNET_ST_CONN` until RECV drains the saved response and releases the channel. A peer RST discards the remaining queue, releases or rearms the channel,
 and prohibits further SEND on that stream (`NERR_STATE` on the released or
@@ -355,9 +368,12 @@ ability to receive payload, including stale-sequence and zero-window frames.
 A successful `SEND` always returns its full requested length. Final received
 bytes are delivered before closure or with `NERR_CLOSED`.
 
-Since 0.3.2, every active TCP `RECV` also sends a pure ACK before waiting for
+Since 0.3.2, an active TCP `RECV` also sends a pure ACK before waiting for
 new data. This advertises the capacity lent by that call's buffer after the
-previous call retracted it. For example, an empty 536-byte pending queue plus
+previous call retracted it. Since 0.4.9 it goes out only when it advertises
+a wider window than the last ACK of the channel did: after an idle call it
+would repeat that ACK exactly, and BSD-derived stacks answer such a
+duplicate with a retransmission. For example, an empty 536-byte pending queue plus
 a 2048-byte caller buffer advertises 2584 bytes; a caller capacity of 2144
 bytes or more reaches the 2680-byte cap. The final cumulative ACK still
 excludes the caller buffer, so no peer data is acknowledged against storage that disappears
@@ -379,7 +395,8 @@ tested Ethernet receive MSS 1460, but that geometry regressed the synchronous
 DLL path: after each public RECV returns, only the 536-byte durable queue
 remains valid, and the next 2048/2144-byte transient caller window is too short
 to sustain a whole-number 1460-byte pipeline. Version 0.3.7 therefore keeps
-UNETRTL receive and outbound chunks at 536 bytes. Direct clients, whose buffer
+UNETRTL receive and outbound chunks at 536 bytes (outbound segments follow
+the peer's MSS since 0.4.9; receive stays at 536). Direct clients, whose buffer
 survives for the connection, retain MSS 1460/window 4380. Arbitrary positive
 DLL RECV sizes remain covered by the pending-tail/retransmission path.
 
@@ -387,8 +404,8 @@ All waits remain bounded. While SEND is suspended, RECV serves saved bytes
 from memory; the next active network operation publishes freed capacity.
 
 This remains a deliberately small TCP client, not a general TCP engine:
-there is one outstanding segment, no congestion window or fast retransmit,
-and close is still best-effort.  Stand-alone utilities compile the compact
+at most four segments are outstanding, there is no congestion window or
+fast retransmit, and close is still best-effort.  Stand-alone utilities compile the compact
 legacy send path unless they explicitly define `USE_TCP_RELIABLE_SEND`;
 the reliable path is enabled for `UNETRTL.DLL`.
 
@@ -396,9 +413,10 @@ the reliable path is enabled for `UNETRTL.DLL`.
 once and returns idle instead of letting the UDP timeout counter wrap to
 approximately 65 seconds.  On TCP, one call first waits for a segment using
 the caller's `IY`, then drains already available segments with one-tick polls
-until the caller buffer is full or the ring is empty.  Data is copied directly
-to the caller buffer; only a final partial segment is retained in the existing
-per-channel pending slot.  Thus a single TCP `RECV` may return more than the
+until the caller buffer is full or the ring is empty.  Data goes directly
+to the caller buffer (since 0.4.9 an in-order segment is read from the card
+straight into it, see below); only a final partial segment is retained in
+the existing per-channel pending slot.  Thus a single TCP `RECV` may return more than the
 536-byte pending-queue size while preserving the same ABI and queue limits. The drain
 coalesces its cumulative ACK into one scoped flush; ordinary receive, `SEND`
 and foreign-channel processing keep their immediate-ACK behavior.  If that
@@ -659,6 +677,49 @@ been traced by the stand maintainer to MAME's shared Z84C015 IRQ0 input:
 internal-device CLEAR can overwrite an asserted external interrupt request.
 No IRQ behavior was changed in this DLL. Emulator audio gaps alone do not
 establish an ISA/IFF regression; real hardware remains the final check.
+
+## Windowed SEND and direct receive (0.4.9)
+
+**SEND.** One call sends the whole buffer. The segment size comes from the
+MSS option of the peer's SYN or SYN+ACK, clamped to 64..1460 (536 when the
+option is missing). When a buffer would take an odd number of full segments,
+it is cut into one more segment of equal size, so that a peer that
+acknowledges every second segment (Windows) answers at once instead of after
+its 200 ms delayed-ACK timer. Up to four segments are in flight, never more
+than the peer's window; a piece cut short by the window goes out only when
+nothing is in flight. Before each new segment the driver takes in frames
+already waiting in the card, so an ACK that closes the window is seen before
+more data is sent. The TCP checksum is completed while the payload is written
+to the card. The ABI is unchanged: `DE` is the confirmed prefix, `NERR_AGAIN`
+resumes with the same channel, buffer and length, and a `SENDSLICE` step is
+one segment on the wire or one receive step.
+
+A call still returns only when its last byte is acknowledged, so the size of
+the buffer passed to SEND matters: each call costs at least one round trip,
+and with a peer that delays every ACK, one delay. Pass buffers of 2 KB or
+more where throughput matters.
+
+**RECV.** While RECV waits, an in-order segment of the channel's peer with a
+plain 20-byte TCP header that fits the room left in the caller's buffer is
+read from the card straight into that buffer. Everything else -- segments with
+options, out of order, overlapping, crossing the end of the buffer, frames
+for the other channel, UDP -- takes the previous path through the DLL's
+receive buffer, which keeps its full 1514 bytes. The opening window update
+of a RECV is sent only when it widens the window (see above).
+
+**Measured.** Host harness (`tools/dev/dll_speed.js`, Z80 cycles plus 1 ms
+peer ticks, a floor for comparing builds, not a forecast):
+
+| Case | 0.4.8 | 0.4.9 |
+|------|-------|-------|
+| SEND 4 KB calls, peer ACKs at once | 122 KB/s | 305 KB/s |
+| SEND, peer ACKs every 2nd segment, else 200 ms | 2.3 KB/s | 331 KB/s |
+| SEND, peer ACKs every segment 40 ms late | 10.9 KB/s | 72.9 KB/s |
+| RECV 2144-byte buffer, CPU cost per byte | 76.3 T | 56.9 T |
+| RECV 2048-byte buffer, CPU cost per byte | 80.1 T | 66.7 T |
+
+MAME and hardware figures are in the release evidence. `UNETTEST -s KB
+[CHUNK] HOST PORT` with `tools/dev/sink_server.py` measures SEND on a stand.
 
 ## Independent SEND work quantum (0.4.7)
 

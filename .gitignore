@@ -22,3 +22,4 @@ config/NET.CFG
 /docs/evidence/**/*.pcap
 /docs/evidence/**/*.pcapng
 /docs/evidence/**/*.sym
+docs/*_PLAN.md

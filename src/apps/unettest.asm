@@ -2,7 +2,7 @@
 ; UNETTEST - backend-neutral smoke test for the UNET network DLL.
 ;
 ;   UNETTEST [-d FILE.DLL] [-u UDPPORT [SIZE]] [-2 DATAPORT]
-;            [-l LISTENPORT] [-a] [-r SLICE] [HOST [PORT]]
+;            [-l LISTENPORT] [-a] [-r SLICE] [-s KB [CHUNK]] [HOST [PORT]]
 ;
 ; Loads a UNET DLL (default UNETRTL.DLL) via libman into window 1, then walks
 ; the API: l_info, GETCAPS, SETOPT, STATUS, NETINIT, GETINFO, RESOLVE, PING,
@@ -25,6 +25,10 @@
 ; -r SLICE HOST PORT checks a complete deterministic HTTP response (8192-byte
 ; body), including CRC32, sequence continuity, EOF and UNET_RXF_LOST.
 ; Pair with tools/dev/unettest_response_server.py; SLICE=0 is blocking.
+; -s KB [CHUNK] HOST PORT measures TCP SEND: KB*1024 bytes in blocking SEND
+; calls of CHUNK bytes (default 2048, at most 3072), then the time in RTC
+; seconds.  Byte i of every call is (i + (i >> 8)) & 255; pair with
+; tools/dev/sink_server.py, which checks the stream and times it exactly.
 ; Because the whole exercise goes through the DLL, the SAME binary tests any
 ; backend - point -d at UNETESP.DLL to exercise the Wi-Fi card instead.
 ;
@@ -245,6 +249,12 @@ START
 	CALL	LISTEN_PHASE
 	JP	.teardown
 .check_async
+	LD	A,(SEND_MODE)
+	OR	A
+	JR	Z,.check_reg
+	CALL	SEND_PHASE
+	JP	.teardown
+.check_reg
 	LD	A,(REG_MODE)
 	OR	A
 	JR	Z,.old_async
@@ -1510,6 +1520,134 @@ REG_PHASE.bad
 	LD	B,3
 	JP	EXIT
 
+; -s: KB*1024 bytes in blocking SEND calls of SEND_CHUNK bytes, then the
+; elapsed RTC seconds.  The stop time is taken when the last SEND returns,
+; that is when the peer has acknowledged every byte; CLOSE is not timed.
+SEND_PHASE
+	LD	HL,RECV_BUF			; byte i = (i + (i >> 8)) & 255
+	LD	BC,SEND_CHUNK_MAX
+	LD	DE,0
+.fill
+	LD	A,E
+	ADD	A,D
+	LD	(HL),A
+	INC	HL
+	INC	DE
+	DEC	BC
+	LD	A,B
+	OR	C
+	JR	NZ,.fill
+	LD	HL,(SEND_KB)			; SEND_LEFT = KB << 10
+	XOR	A
+	ADD	HL,HL
+	ADC	A,A
+	ADD	HL,HL
+	ADC	A,A
+	LD	(SEND_LEFT+3),A
+	LD	(SEND_LEFT+1),HL
+	XOR	A
+	LD	(SEND_LEFT),A
+	XOR	A
+	LD	DE,HOST_BUFF
+	LD	IX,PORT_BUFF
+	LD	B,UNET_FN_CONNECT
+	CALL	DO_CALL
+	OR	A
+	JP	NZ,.bad
+	CALL	SECS_OF_HOUR
+	LD	(SEND_T0),HL
+.loop
+	LD	HL,(SEND_LEFT+2)		; len = min(CHUNK, LEFT)
+	LD	A,H
+	OR	L
+	LD	BC,(SEND_CHUNK)
+	JR	NZ,.len
+	LD	HL,(SEND_LEFT)
+	PUSH	HL
+	OR	A
+	SBC	HL,BC
+	POP	HL
+	JR	NC,.len
+	LD	B,H
+	LD	C,L
+.len
+	PUSH	BC
+	XOR	A
+	LD	DE,RECV_BUF
+	PUSH	BC
+	POP	IX
+	LD	B,UNET_FN_SEND
+	CALL	DO_CALL
+	POP	BC
+	OR	A
+	JR	NZ,.bad
+	EX	DE,HL				; every byte must be acknowledged
+	OR	A
+	SBC	HL,BC
+	JR	NZ,.bad
+	LD	HL,(SEND_LEFT)			; LEFT -= len
+	OR	A
+	SBC	HL,BC
+	LD	(SEND_LEFT),HL
+	LD	HL,(SEND_LEFT+2)
+	LD	BC,0
+	SBC	HL,BC
+	LD	(SEND_LEFT+2),HL
+	LD	A,H
+	OR	L
+	LD	HL,(SEND_LEFT)
+	OR	H
+	OR	L
+	JR	NZ,.loop
+	CALL	SECS_OF_HOUR
+	LD	DE,(SEND_T0)
+	OR	A
+	SBC	HL,DE
+	JR	NC,.elapsed
+	LD	DE,3600				; the hour turned over
+	ADD	HL,DE
+.elapsed
+	PUSH	HL
+	LD	HL,MSG_SEND_KB
+	CALL	PUTS
+	LD	HL,(SEND_KB)
+	CALL	PUT_DEC_HL
+	LD	HL,MSG_SEND_IN
+	CALL	PUTS
+	POP	HL
+	CALL	PUT_DEC_HL
+	LD	HL,MSG_SEND_S
+	JP	PUTS_LN
+.bad
+	CALL	DUMP_LASTERR
+	LD	HL,MSG_SEND_BAD
+	CALL	PUTS_LN
+	CALL	FREE_AND_DONE
+	LD	B,3
+	JP	EXIT
+
+; HL = minutes * 60 + seconds of the RTC (0..3599).
+SECS_OF_HOUR
+	PUSH	IX
+	LD	C,DSS_SYSTIME
+	RST	DSS				; H = hours, L = minutes, B = seconds
+	POP	IX
+	LD	H,0
+	ADD	HL,HL
+	ADD	HL,HL
+	LD	D,H
+	LD	E,L				; 4m
+	ADD	HL,HL
+	ADD	HL,HL
+	ADD	HL,HL
+	ADD	HL,HL				; 64m
+	OR	A
+	SBC	HL,DE				; 60m
+	LD	E,B
+	LD	D,0
+	ADD	HL,DE
+	RET
+
 ; Record the first eight stream bytes even across short RECV blocks.
 REG_SAVE_FIRST
 	PUSH	BC
@@ -1738,6 +1876,7 @@ PARSE_ARGS
 	LD	(LISTEN_MODE),A
 	LD	(ASYNC_MODE),A
 	LD	(REG_MODE),A
+	LD	(SEND_MODE),A
 	LD	(UDP_TEST_SIZE),A
 	LD	(UDP_TEST_SIZE+1),A		; default: fixed 21-byte payload
 	; init parse state
@@ -1778,6 +1917,10 @@ PARSE_ARGS
 	LD	DE,STR_DASH_R
 	CALL	STREQ
 	JP	Z,.flag_r
+	LD	HL,TOKEN_BUF
+	LD	DE,STR_DASH_S
+	CALL	STREQ
+	JP	Z,.flag_s
 	JP	USAGE_EXIT			; unknown flag
 .flag_d
 	LD	DE,DLL_NAME
@@ -1861,6 +2004,45 @@ PARSE_ARGS
 .flag_a
 	LD	A,1
 	LD	(ASYNC_MODE),A
+	JP	.next_flag
+.flag_s
+	LD	DE,TOKEN_BUF
+	LD	C,TOKEN_BUF_SIZE
+	CALL	NEXT_TOKEN
+	JP	C,USAGE_EXIT			; -s without a size
+	LD	HL,TOKEN_BUF
+	CALL	PARSE_DEC_TOKEN
+	JP	C,USAGE_EXIT
+	LD	A,H
+	OR	L
+	JP	Z,USAGE_EXIT
+	LD	(SEND_KB),HL
+	LD	A,1
+	LD	(SEND_MODE),A
+	LD	HL,SEND_CHUNK_DEF
+	LD	(SEND_CHUNK),HL
+	; Optional CHUNK: same peek-and-rewind as -u SIZE.
+	LD	HL,(PARSE_PTR)
+	LD	(SAVE_PARSE_PTR),HL
+	LD	A,(PARSE_LEFT)
+	LD	(SAVE_PARSE_LEFT),A
+	LD	DE,TOKEN_BUF
+	LD	C,TOKEN_BUF_SIZE
+	CALL	NEXT_TOKEN
+	JP	C,.next_flag
+	LD	HL,TOKEN_BUF
+	CALL	PARSE_DEC_TOKEN
+	JP	C,.u_restore
+	LD	A,H
+	OR	L
+	JP	Z,USAGE_EXIT
+	LD	DE,SEND_CHUNK_MAX + 1
+	PUSH	HL
+	OR	A
+	SBC	HL,DE
+	POP	HL
+	JP	NC,USAGE_EXIT
+	LD	(SEND_CHUNK),HL
 	JP	.next_flag
 .host_is_tok
 	LD	HL,TOKEN_BUF
@@ -2205,7 +2387,7 @@ PRINT_RECV
 ; ======================================================
 MSG_BANNER	DB "UNETTEST - universal network DLL smoke test",0
 MSG_USAGE	DB "Usage: UNETTEST [-d FILE.DLL] [-u UDPPORT [SIZE]] [-2 DATAPORT]",0
-MSG_USAGE2	DB "               [-l LISTENPORT] [-a] [-r SLICE] [HOST [PORT]]",0
+MSG_USAGE2	DB "               [-l LISTENPORT] [-a] [-r SLICE] [-s KB [CHUNK]] [HOST [PORT]]",0
 MSG_LOADING	DB "Loading ",0
 MSG_DLL		DB "DLL: ",0
 MSG_VER		DB "  v",0
@@ -2222,6 +2404,10 @@ MSG_PING	DB "ping: ",0
 MSG_MS		DB " ms",0
 MSG_CONNECT	DB "connect ",0
 MSG_SENT	DB "request sent",0
+MSG_SEND_KB	DB "send: ",0
+MSG_SEND_IN	DB " KB acknowledged in ",0
+MSG_SEND_S	DB " s",0
+MSG_SEND_BAD	DB "send test FAILED",0
 MSG_REPLY	DB "--- reply ---",0
 MSG_CLOSED	DB "--- closed ---",0
 MSG_DONE	DB "done.",0
@@ -2312,6 +2498,7 @@ STR_DASH_2	DB "-2",0
 STR_DASH_L	DB "-l",0
 STR_DASH_A	DB "-a",0
 STR_DASH_R	DB "-r",0
+STR_DASH_S	DB "-s",0
 
 REQ_HEAD	DB "HEAD / HTTP/1.0",13,10,"Host: ",0
 REQ_TAIL	DB 13,10,"Connection: close",13,10,13,10,0
@@ -2388,7 +2575,12 @@ REG_TOTAL	EQU REG_SLICE + 2
 REG_CRC		EQU REG_TOTAL + 2
 REG_ROUNDS	EQU REG_CRC + 4
 REG_FIRST	EQU REG_ROUNDS + 2
-DEC_BUF		EQU REG_FIRST + 8
+SEND_MODE	EQU REG_FIRST + 8	; 1 = -s given
+SEND_KB		EQU SEND_MODE + 1
+SEND_CHUNK	EQU SEND_KB + 2
+SEND_LEFT	EQU SEND_CHUNK + 2	; 32-bit bytes still to send
+SEND_T0		EQU SEND_LEFT + 4	; seconds within the hour at the start
+DEC_BUF		EQU SEND_T0 + 2
 INFO_BUF	EQU DEC_BUF + 8
 DLL_NAME	EQU INFO_BUF + 32
 DLL_PATH	EQU DLL_NAME + DLL_NAME_SIZE
@@ -2420,6 +2612,11 @@ LISTEN_ACCEPT_TRIES	EQU 15		; 15 x 2000 ms before giving up on a peer
 ASYNC_SLICE_MS	EQU 150			; SETOPT SENDSLICE: min useful is 50
 ASYNC_PAYLOAD_LEN	EQU 1200	; > 2 TCP_MSS chunks, well under PATTERN_BUF_SIZE
 ASYNC_MAX_AGAIN	EQU 20			; bounded NERR_AGAIN resume loop
+
+SEND_CHUNK_DEF	EQU 2048
+SEND_CHUNK_MAX	EQU 3072		; RECV_BUF + PATTERN_BUF, contiguous
+	ASSERT PATTERN_BUF == RECV_BUF + RECV_BUF_SIZE
+	ASSERT RECV_BUF_SIZE + PATTERN_BUF_SIZE >= SEND_CHUNK_MAX
 
 	ASSERT STACK_TOP <= 0xC000
 

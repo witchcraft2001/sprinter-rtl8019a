@@ -385,7 +385,8 @@ TCP_ATTEMPT_MS_LEFT	EQU TCP_BSS_BASE + 0x35	; 2 bytes
 TCP_PEER_WIN	EQU	TCP_BSS_BASE + 0x37 ; host order, from last fresh ACK
 TCP_WL1	EQU	TCP_BSS_BASE + 0x39 ; network-order sequence
 TCP_WL2	EQU	TCP_BSS_BASE + 0x3D ; network-order ACK
-TCP_FLIGHT_END	EQU	TCP_BSS_BASE + 0x41 ; current wire segment end
+TCP_PEER_MSS	EQU	TCP_BSS_BASE + 0x41 ; host order: peer's SYN MSS, 64..1460
+TCP_ADV_LAST	EQU	TCP_BSS_BASE + 0x43 ; host order: last window we advertised
 TCP_PERSIST_INTERVAL	EQU	TCP_BSS_BASE + 0x45 ; 1000, 2000, 4000 ms
 TCP_PERSIST	EQU	TCP_BSS_BASE + 0x47
 TCP_PROBE_LIVE	EQU	TCP_BSS_BASE + 0x48

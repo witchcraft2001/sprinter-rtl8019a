@@ -484,6 +484,7 @@ OPEN
 	; Build & send pure ACK to complete the handshake.
 	IFDEF	UNET_DLL
 	CALL	INIT_PEER_WINDOW
+	CALL	PARSE_PEER_MSS
 	ENDIF
 	CALL	BUILD_ACK
 	CALL	XMIT_TX_BUF
@@ -841,6 +842,7 @@ BUILD_SYN
 	IFDEF	UNET_DLL
 WRITE_RX_WINDOW
 	CALL	@UNET.RX_WINDOW
+	LD	(TCP_ADV_LAST),HL	; F_RECV's opening ACK compares against it
 	LD	A,H
 	LD	(DE),A
 	INC	DE
@@ -1292,6 +1294,7 @@ CSUM_PSEUDO
 	INC	HL
 .LEN_OK
 	RET
+	IFNDEF	UNET_DLL			; the DLL sums its payload in RTL
 WRITE_TCP_CSUM_DATA_SG
 	CALL	CSUM_PSEUDO
 	LD	DE,@MAIN.TX_BUF + 14 + IP_HDR_LEN
@@ -1314,6 +1317,7 @@ WRITE_TCP_CSUM_DATA_SG
 	INC	HL
 .EVEN
 	JP	CSUM_STORE
+	ENDIF
 
 	ENDIF
 
@@ -1694,6 +1698,7 @@ LISTEN_POLL
 	JP	.TICK
 .GOT_SYN
 	CALL	COMMIT_RX
+	CALL	PARSE_PEER_MSS
 	LD	HL,@MAIN.RX_BUF + 6			; Ethernet src MAC
 	LD	DE,TCP_REMOTE_MAC
 	LD	BC,6
@@ -2270,6 +2275,79 @@ UPDATE_SEND_ACK.ACK_DIFF
 	; preserve the sign of the high byte for modulo-32 comparisons.
 	RET
 .LOW_OR	DB	0
+
+; PARSE_PEER_MSS: RX_BUF holds the peer's SYN or SYN+ACK.  TCP_PEER_MSS =
+; its MSS option clamped to 64..1460 (one frame fits the card's TX
+; buffer), or 536 without one (RFC 9293 3.7.1).  Malformed option lists
+; stop the scan and keep what was found so far.
+PARSE_PEER_MSS
+	LD	HL,536
+	LD	(TCP_PEER_MSS),HL
+	LD	A,(@MAIN.RX_BUF + 14 + IP_HDR_LEN + 12)
+	AND	0xF0
+	RRCA
+	RRCA
+	SUB	20
+	RET	C
+	RET	Z
+	LD	B,A			; option bytes
+	LD	HL,@MAIN.RX_BUF + 14 + IP_HDR_LEN + 20
+.LP
+	LD	A,(HL)
+	OR	A
+	RET	Z			; end of option list
+	DEC	A
+	JR	NZ,.KIND
+	INC	HL			; NOP
+	DJNZ	.LP
+	RET
+.KIND
+	LD	A,B
+	CP	4
+	RET	C			; no room for a kind+length+value
+	INC	HL
+	LD	C,(HL)			; option length
+	DEC	HL
+	LD	A,(HL)
+	CP	2
+	JR	Z,.MSS
+	LD	A,C
+	CP	2
+	RET	C
+	LD	A,B
+	SUB	C
+	RET	C
+	RET	Z
+	LD	B,A
+	LD	A,L
+	ADD	A,C
+	LD	L,A
+	JR	NC,.LP
+	INC	H
+	JR	.LP
+.MSS
+	INC	HL
+	INC	HL
+	LD	D,(HL)
+	INC	HL
+	LD	E,(HL)
+	EX	DE,HL
+	LD	DE,64
+	OR	A
+	SBC	HL,DE
+	ADD	HL,DE
+	JR	NC,.NOT_LOW
+	EX	DE,HL
+.NOT_LOW
+	LD	DE,1461
+	OR	A
+	SBC	HL,DE
+	ADD	HL,DE
+	JR	C,.STORE
+	LD	HL,1460
+.STORE
+	LD	(TCP_PEER_MSS),HL
+	RET
 
 	ENDIF
 
@@ -3206,9 +3284,13 @@ BUILD_DATA
 	IFDEF	UNET_DLL
 	LD	A,TF_PSH | TF_ACK
 	CALL	BUILD_FIN.HEADER
-	LD	HL,TCP_SND_UNA
+	LD	HL,TCP_SEND_SEQ		; the windowed SEND's segment start
 	LD	DE,@MAIN.TX_BUF + 14 + IP_HDR_LEN + 4
+	PUSH	DE
 	CALL	COPY_SEQ32
+	POP	DE
+	LD	BC,(SEND.SEG_OFF)
+	CALL	ADD32_BE_BC
 	ELSE
 	CALL	BUILD_ETH_IP
 	; --- TCP header ---
@@ -3285,7 +3367,17 @@ BUILD_DATA
 	CALL	CSUM_ACCUM_BE
 	LD	(XMIT_DATA.HDR_SUM),HL
 	ELSE
+	IFDEF	UNET_DLL
+	; SEND sends it through RTL.SEND_FRAME_SG_CSUM, which sums the
+	; payload on its way to the card and completes the field.
+	CALL	CSUM_PSEUDO
+	LD	DE,@MAIN.TX_BUF + 14 + IP_HDR_LEN
+	LD	BC,20
+	CALL	CSUM_ACCUM_BE
+	LD	(@RTL.TX_CSUM_PART),HL
+	ELSE
 	CALL	WRITE_TCP_CSUM_DATA_SG
+	ENDIF
 	ENDIF
 	ELSE
 	CALL	WRITE_TCP_CSUM

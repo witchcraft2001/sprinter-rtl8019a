@@ -57,6 +57,10 @@ is blocking, `25` uses SENDSLICE. Exit 0 requires exact content, CRC32 and
 EOF without LOST; exit 3 reports transport/content failure, 1 usage,
 2 DLL/load/hardware failure, 4 missing network configuration.
 See UNETRTL.TXT for the response format and host helper.
+`UNETTEST -s KB [CHUNK] HOST PORT` sends KB kilobytes of a fixed pattern
+with blocking SEND calls of CHUNK bytes (default 2048, at most 3072) and
+prints the time; `tools/dev/sink_server.py` on the host checks the bytes and
+prints the rate. Exit 0 success, 3 SEND failure; 1, 2 and 4 as above.
 
 Developer floppy diagnostic: `DLWIN3 URL` is an experimental DLDIRECT with
 a 4380-byte TCP receive window (ordinary DLDIRECT keeps 2920). It discards

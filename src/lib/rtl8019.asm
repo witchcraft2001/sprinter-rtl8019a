@@ -49,6 +49,17 @@
 	DEFINE USE_UTIL_PARSE_HEX_BYTE
 	ENDIF
 
+	; RTL_SPLIT_READ: READ_PACKET reads a frame's headers first and asks
+	; where the rest goes -- TCP.RX_SPLIT_DEST in the FTP/WGET EXEs,
+	; UNET.RX_SPLIT_DEST in the DLL (TCP payload straight to the RECV
+	; caller).
+	IFDEF	USE_TCP_RX_DIRECT
+	DEFINE	RTL_SPLIT_READ
+	ENDIF
+	IFDEF	UNET_DLL
+	DEFINE	RTL_SPLIT_READ
+	ENDIF
+
 	INCLUDE "rtl8019.inc"
 	INCLUDE "isa.inc"
 	INCLUDE "util.asm"
@@ -1580,25 +1591,28 @@ DMA_WRITE_CSUM
 ; ------------------------------------------------------
 DMA_WRITE_SG
 	ASSERT	RTL_DMA_SETTLE = 0
-	LD	IX,(RTL_BASE_PTR)
-	LD	(IX+RTL_CR_OFF),CR_PAGE0_START
-	LD	(IX+RTL_ISR_OFF),ISR_RDC
-	LD	BC,(TX_LENGTH)
-	LD	(IX+RTL_RBCR0_OFF),C
-	LD	(IX+RTL_RBCR1_OFF),B
-	LD	(IX+RTL_RSAR0_OFF),E
-	LD	(IX+RTL_RSAR1_OFF),D
-	LD	(IX+RTL_CR_OFF),CR_DMA_WRITE
-	LD	HL,(RTL_BASE_PTR)
-	LD	DE,RTL_DATA_OFF
+	; Two bursts.  Payload + virtual pad first, at their place right
+	; behind the header, summed on the way; then the header, which by
+	; then carries the finished checksum (SEND_FRAME_SG_CSUM).  A retry
+	; repeats both: .CSUM_PART is kept, so the field comes out the same.
+	PUSH	DE			; header destination
+	LD	HL,(TX_HDR_LEN)
 	ADD	HL,DE
-	EX	DE,HL				; DE = fixed data-port address
-	LD	HL,(TX_SOURCE_PTR)
+	EX	DE,HL			; DE = payload destination
+	LD	HL,(TX_LENGTH)
 	LD	BC,(TX_HDR_LEN)
-	CALL	.PUSH_REGION
+	OR	A
+	SBC	HL,BC
+	LD	B,H
+	LD	C,L			; BC = payload + pad
+	LD	A,B
+	OR	C
+	JR	Z,.SUMMED		; HL = 0: nothing to sum
+	CALL	.START
 	LD	HL,(TX_PAY_PTR)
 	LD	BC,(TX_PAY_LEN)
-	CALL	.PUSH_REGION
+	CALL	.PUSH_SUM		; HL = payload sum
+	PUSH	HL
 	; Virtual pad: TX_LENGTH - TX_HDR_LEN - TX_PAY_LEN zero bytes,
 	; written straight to the data port -- never into any buffer.
 	LD	HL,(TX_LENGTH)
@@ -1610,6 +1624,36 @@ DMA_WRITE_SG
 	LD	B,H
 	LD	C,L
 	CALL	.PUSH_ZERO
+	CALL	.WAIT_RDC
+	POP	HL
+	JR	C,.FAIL
+.SUMMED
+	LD	DE,0
+.CSUM_FIELD	EQU	$-2		; SEND_FRAME_SG_CSUM: field address, else 0
+	LD	A,D
+	OR	E
+	JR	Z,.HEADER
+	LD	BC,0
+.CSUM_PART	EQU	$-2		; TX_CSUM_PART: sum of the rest
+	ADD	HL,BC
+	JR	NC,.FIELD
+	INC	HL			; <= 0xFFFE before: no new carry
+.FIELD
+	LD	A,H
+	CPL
+	LD	(DE),A
+	INC	DE
+	LD	A,L
+	CPL
+	LD	(DE),A
+.HEADER
+	POP	DE
+	LD	BC,(TX_HDR_LEN)
+	CALL	.START
+	LD	HL,(TX_SOURCE_PTR)
+	LD	BC,(TX_HDR_LEN)
+	CALL	.PUSH_SUM		; the sum of the header is not needed
+.WAIT_RDC
 	LD	IX,(RTL_BASE_PTR)
 	LD	BC,RTL_RDC_LOOPS
 .WRDC
@@ -1622,25 +1666,116 @@ DMA_WRITE_SG
 	JR	NZ,.WRDC
 	SCF
 	RET
+.FAIL
+	POP	DE
+	RET
 .OK
 	LD	(IX+RTL_ISR_OFF),ISR_RDC
 	LD	(IX+RTL_CR_OFF),CR_DMA_ABORT
 	OR	A
 	RET
-.PUSH_REGION
-	; Copy BC bytes from (HL) to the fixed data port at (DE).
-	; Preserves DE.  Trashes A, BC, HL.
+.START
+	; Arm a remote-DMA write of BC bytes to packet RAM at DE.
+	; Out: DE = fixed data-port address.  Trashes HL, IX.
+	LD	IX,(RTL_BASE_PTR)
+	LD	(IX+RTL_CR_OFF),CR_PAGE0_START
+	LD	(IX+RTL_ISR_OFF),ISR_RDC
+	LD	(IX+RTL_RBCR0_OFF),C
+	LD	(IX+RTL_RBCR1_OFF),B
+	LD	(IX+RTL_RSAR0_OFF),E
+	LD	(IX+RTL_RSAR1_OFF),D
+	LD	(IX+RTL_CR_OFF),CR_DMA_WRITE
+	LD	HL,(RTL_BASE_PTR)
+	LD	DE,RTL_DATA_OFF
+	ADD	HL,DE
+	EX	DE,HL
+	RET
+.PUSH_SUM
+	; Copy BC (0..2047) bytes from (HL) to the fixed data port at (DE)
+	; and sum them as big-endian 16-bit words (a trailing odd byte as a
+	; high byte), the ones'-complement way of the IP/TCP checksum.
+	; High bytes add into C, low bytes into IXL, one carry chain: the
+	; carry of a high-byte add is the end-around one of the low byte.
+	; No alternate registers -- the UNET ABI does not hand them over.
+	; ~33 T/byte.  Out: HL = sum (not complemented).  Preserves DE.
+	; Trashes A, BC, IXL.
+	LD	A,C
+	LD	(.SUM_TAIL),A		; bit 0: odd byte; bits 1-2: words
+	SRL	B
+	RR	C
+	SRL	B
+	RR	C
+	SRL	B
+	RR	C			; C = 8-byte groups (B = 0)
+	LD	B,C
+	LD	C,0
+	LD	IXL,C
 	LD	A,B
-	OR	C
-	RET	Z
-.PLP
+	OR	A			; CF = 0 starts the chain
+	JR	Z,.SUM_WORDS
+.SUM_LP
+	DUP	4
 	LD	A,(HL)
 	LD	(DE),A
 	INC	HL
-	DEC	BC
-	LD	A,B
-	OR	C
-	JR	NZ,.PLP
+	ADC	A,C
+	LD	C,A
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	ADC	A,IXL
+	LD	IXL,A
+	EDUP
+	DJNZ	.SUM_LP
+	CALL	.SUM_FOLD
+.SUM_WORDS
+	LD	A,0
+.SUM_TAIL	EQU	$-1
+	AND	6
+	JR	Z,.SUM_ODD
+	RRCA				; CF = 0
+	LD	B,A
+.SUM_WLP
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	ADC	A,C
+	LD	C,A
+	LD	A,(HL)
+	LD	(DE),A
+	INC	HL
+	ADC	A,IXL
+	LD	IXL,A
+	DJNZ	.SUM_WLP
+	CALL	.SUM_FOLD
+.SUM_ODD
+	LD	A,(.SUM_TAIL)
+	RRA
+	JR	NC,.SUM_DONE
+	LD	A,(HL)
+	LD	(DE),A
+	ADD	A,C
+	LD	C,A
+	LD	A,IXL
+	ADC	A,0
+	LD	IXL,A
+	CALL	.SUM_FOLD
+.SUM_DONE
+	LD	H,C
+	LD	A,IXL
+	LD	L,A
+	RET
+.SUM_FOLD
+	; CF = carry out of a low-byte add: it belongs to the high byte,
+	; and a carry out of that one wraps around to the low byte.
+	LD	A,C
+	ADC	A,0
+	LD	C,A
+	LD	A,IXL
+	ADC	A,0
+	LD	IXL,A
+	RET	NC
+	INC	C			; C was 0 after its wrap: no new carry
 	RET
 .PUSH_ZERO
 	; Write BC zero bytes to the fixed data port at (DE), without
@@ -1732,6 +1867,7 @@ TX_LAST_TPSR	EQU RTL_TX_LAST_TPSR
 TX_HDR_LEN	EQU RTL_TX_HDR_LEN
 TX_PAY_PTR	EQU RTL_TX_PAY_PTR
 TX_PAY_LEN	EQU RTL_TX_PAY_LEN
+TX_CSUM_PART	EQU DMA_WRITE_SG.CSUM_PART
 	ELSE
 	IFDEF	USE_RTL_SEND_FRAME_SG
 TX_PAY_PTR	EQU RTL_TX_PAY_PTR
@@ -1961,6 +2097,14 @@ SEND_FRAME
 	LD	(TX_PAY_LEN),A
 	LD	(TX_PAY_LEN+1),A
 SEND_FRAME_SG
+	LD	DE,0
+; SEND_FRAME_SG_CSUM: SEND_FRAME_SG that also completes a checksum: DE =
+; address of its big-endian field inside the header buffer, TX_CSUM_PART
+; = the sum of everything else it covers (field taken as 0, not
+; complemented).  The payload is summed on its way to the card; it must
+; start at an even offset of the checksummed span.
+SEND_FRAME_SG_CSUM
+	LD	(DMA_WRITE_SG.CSUM_FIELD),DE
 	LD	(TX_SOURCE_PTR),HL
 	LD	(TX_HDR_LEN),BC
 	; Ethernet minimum (60 bytes without FCS) applies to header+
@@ -2833,7 +2977,7 @@ READ_PACKET_COMMON
 	INC	DE
 	INC	DE
 	LD	(.BODY_ADDR),DE
-	IFDEF USE_TCP_RX_DIRECT
+	IFDEF RTL_SPLIT_READ
 	; Split read for TCP direct receive: the head (SPLIT_HEAD bytes, or
 	; the whole body of a shorter frame) into the caller's buffer, then
 	; the rest wherever TCP.RX_SPLIT_DEST says.  The body starts 4 bytes
@@ -2854,7 +2998,11 @@ READ_PACKET_COMMON
 	POP	BC
 	RET	C
 	LD	HL,(.BODY_PTR)
+	IFDEF	UNET_DLL
+	CALL	@UNET.RX_SPLIT_DEST	; HL = destination, BC = bytes to read
+	ELSE
 	CALL	@TCP.RX_SPLIT_DEST	; HL = destination, BC = bytes to read
+	ENDIF
 	LD	DE,(.BODY_ADDR)
 	LD	A,E
 	ADD	A,SPLIT_HEAD
@@ -2975,7 +3123,7 @@ READ_PACKET_COMMON
 .PKT_ADDR	DW 0
 .BODY_LEN	DW 0
 .BODY_ADDR	DW 0
-	IFNDEF USE_TCP_RX_DIRECT
+	IFNDEF RTL_SPLIT_READ
 .FIRST_LEN	DW 0
 	ENDIF
 .HDR_TRIES	DB 0
@@ -2996,9 +3144,11 @@ COMMIT_PACKET
 	RET
 	ENDIF
 
-	IFDEF USE_TCP_RX_DIRECT
+	IFDEF RTL_SPLIT_READ
+	IFNDEF	UNET_DLL
 	IFDEF USE_RTL_PEEK_PACKET
 	ASSERT 0, "USE_TCP_RX_DIRECT splits READ_PACKET, not PEEK_PACKET"
+	ENDIF
 	ENDIF
 	IF RTL_DMA_SETTLE > 0
 	ASSERT 0, "USE_TCP_RX_DIRECT needs the fast remote-DMA path"

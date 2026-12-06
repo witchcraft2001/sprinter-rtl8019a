@@ -341,7 +341,7 @@ for (const mss of [536, 1460]) {
 }
 
 // Deterministic packet geometry and public ABI failure paths.
-const { probe, BIGPAY_LEN } = require('./exe-harness/unet-probe');
+const { probe, BIGPAY_LEN, WIDEPAY_LEN } = require('./exe-harness/unet-probe');
 const { parseTcpSegment, buildTcpSegment, buildUdpReply, udpDatagram, buildDnsResponse, buildArpRequest, respond } = require('./exe-harness/net-builders');
 const init = { fn: 3 };
 const connect = (a = 0) => ({ fn: 5, a, de: 'HOST', ix: a ? 'PORT2' : 'PORT' });
@@ -360,7 +360,8 @@ function peer(onData, options = {}) {
         t = sessions[seg.srcPort] = { clientMac: seg.sourceMac, clientIp: seg.sourceIp, clientPort: seg.srcPort,
           serverMac: seg.destMac, serverIp: seg.destIp, serverPort: seg.dstPort,
           serverSeq: options.serverSeq ?? 0x12345679, clientNext: (seg.seq + 1) >>> 0 };
-        card.schedule(1, buildTcpSegment(t, { flags: 18, seq: (t.serverSeq - 1) >>> 0, ack: t.clientNext, window: typeof options.window === 'function' ? options.window(seg) : (options.window ?? 2680) }));
+        card.schedule(1, buildTcpSegment(t, { flags: 18, seq: (t.serverSeq - 1) >>> 0, ack: t.clientNext, window: typeof options.window === 'function' ? options.window(seg) : (options.window ?? 2680),
+          ...(options.synOptions ? { options: options.synOptions } : options.mss !== undefined ? { mss: options.mss } : {}) }));
       } else if (t) {
         if (seg.payload.length) t.clientNext = (seg.seq + seg.payload.length) >>> 0;
         onData({ card, seg, t, sessions, emit: (opts, delay = 1) => card.schedule(delay,
@@ -372,6 +373,9 @@ function peer(onData, options = {}) {
 function checkProbe(r) {
   assert.strictEqual(r.exitCode, 0);
   assert.ok(r.cleanup.isaClosed && r.cleanup.filesClosed);
+  // 0.4.9: the TCP checksum is completed by the driver while it writes the
+  // payload to the card; every frame on the wire must still verify.
+  assert.deepStrictEqual(r.badTxChecksums, [], 'bad IP/TCP/UDP checksum on the wire');
   assert.ok(r.events.every(e => (e.lost || []).every(v => v === 0)), 'no silently discarded TCP payload');
   count();
 }
@@ -1539,6 +1543,88 @@ for (const dllWindow of [1, 2]) {
   checkProbe(r);
 }
 
+// Resolver and PING in the cold overlay (0.4.9).  The whole job -- literal
+// parse, next hop, ARP/DNS retries, echo -- runs as a state machine on the
+// WIN0 page; these pin the externally visible behaviour.
+{
+  const { isArpRequest } = require('./exe-harness/net-builders');
+  const dnsScenario = (extra = {}) => {
+    const scenario = dllScenario(extra);
+    scenario.environment.NET_DNS1 = '192.168.7.1';
+    return scenario;
+  };
+  const writeHost = (host, at) => ({ ...init, after: ({ symbols, write }) => {
+    for (const [i, byte] of Buffer.from(host + '\0').entries()) write((at ?? symbols.BIGPAY) + i, byte);
+  } });
+  // unet.inc allows a host string in WIN0.  The cold page replaces WIN0
+  // while it runs, so the name has to be staged in DLL memory first; the
+  // overlay used to read its own page at that address (NERR_DNS).
+  for (const dllWindow of [1, 2]) {
+    for (const host of ['192.168.7.1', 'short.test']) {
+      const r = probe([writeHost(host, 0x3F00), { fn: 11, de: 0x3F00, ix: 'BUFFER' }],
+        dnsScenario({ responders: { arp: arpToServer, dns: { ip: [192, 168, 7, 1] } } }), undefined, dllWindow);
+      assert.strictEqual(r.results[1].a, 0, `WIN0 host ${host} did not resolve`);
+      assert.deepStrictEqual(r.results[1].data.subarray(0, 12), Buffer.from('192.168.7.1\0'));
+      checkProbe(r);
+    }
+  }
+  // An unanswered ARP: three requests 3000 ticks apart, then NERR_CONNECT.
+  {
+    const sent = [];
+    const r = probe([init, connect()], dllScenario(), card => {
+      card.onTransmit = frame => { if (isArpRequest(frame)) sent.push(card.currentMs); };
+    });
+    assert.strictEqual(r.results[1].a, 4);
+    assert.deepStrictEqual(sent.map(t => t - sent[0]), [0, 3000, 6000]);
+    checkProbe(r);
+  }
+  // An unanswered DNS query: three identical queries 3000 ticks apart, then
+  // NERR_TIMEOUT.
+  {
+    const sent = [];
+    const r = probe([writeHost('short.test'), { fn: 11, de: 'BIGPAY', ix: 'BUFFER' }], dnsScenario(), card => {
+      card.onTransmit = frame => {
+        const udp = udpDatagram(frame);
+        if (udp && udp.destPort === 53) sent.push([card.currentMs, Buffer.from(frame).toString('hex')]);
+        else respond(frame, card, { responders: { arp: arpToServer } });
+      };
+    });
+    assert.strictEqual(r.results[1].a, 12);
+    assert.deepStrictEqual(sent.map(([t]) => t - sent[0][0]), [0, 3000, 6000]);
+    assert.ok(sent.every(([, f]) => f === sent[0][1]), 'DNS retries differ');
+    checkProbe(r);
+  }
+  // Esc in the middle of the DNS wait ends it there: NERR_CANCEL, no retry.
+  {
+    let queries = 0;
+    const r = probe([writeHost('short.test'), { fn: 17, a: 1, de: 1 }, { fn: 11, de: 'BIGPAY', ix: 'BUFFER' }],
+      dnsScenario({ keys: ['escape'], keyAtScan: 1500 }), card => {
+        card.onTransmit = frame => {
+          const udp = udpDatagram(frame);
+          if (udp && udp.destPort === 53) queries++;
+          else respond(frame, card, { responders: { arp: arpToServer } });
+        };
+      });
+    assert.strictEqual(r.results[2].a, 8);
+    assert.strictEqual(queries, 1);
+    const call = r.events.findIndex(e => e.label === 'ABI 11 #2');
+    assert.ok(r.events[call].ms < 3000, 'cancel did not end the DNS wait');
+    checkProbe(r);
+  }
+  // PING: a lost echo is NERR_TIMEOUT with DE=0 and res=08 in LASTERR; the
+  // next one reports its RTT in ticks.
+  {
+    const r = probe([init, { fn: 12, de: 'HOST', iy: 100 }, { fn: 16, de: 'BUFFER', ix: 72 },
+      { fn: 12, de: 'HOST', iy: 100 }], dllScenario({ responders: { arp: arpToServer, icmp: { afterMs: 5, drop: 1 } } }));
+    assert.strictEqual(r.results[1].a, 12);
+    assert.strictEqual(r.results[1].de, 0);
+    assert.match(r.results[2].data.toString('latin1'), /st=PING nerr=0C tcp=00 res=08 /);
+    assert.strictEqual(r.results[3].a, 0);
+    assert.strictEqual(r.results[3].de, 5);
+    checkProbe(r);
+  }
+}
+
 // 0.4.4 review regressions. Collect failures so one broken path does not
 // hide independent review findings on the baseline DLL.
 const reviewFailures = [];
@@ -1605,6 +1691,10 @@ for (const dllWindow of [1, 2]) {
               emit({ flags: 17, ack: (seqBase + accepted) >>> 0, window: smallWindow ? 163 : 536 });
             } else if (closedAt === undefined) {
               got.push(Buffer.from(seg.payload.slice(0, 163))); accepted += 163; closedAt = card.currentMs;
+              emit({ flags: 16, seq: peerNext, ack: (seqBase + accepted) >>> 0, window: 0 });
+            } else if (card.currentMs <= closedAt && seg.payload.length > 1) {
+              // Windowed SEND: already in flight before the zero window could
+              // reach the client.  A closed receiver drops it.
               emit({ flags: 16, seq: peerNext, ack: (seqBase + accepted) >>> 0, window: 0 });
             } else if (card.currentMs - closedAt < 2500) {
               assert.strictEqual(seg.payload.length, 1, 'full data in half-closed zero window');
@@ -1921,6 +2011,477 @@ for (const dllWindow of [1, 2]) {
 assert.deepStrictEqual(reviewFailures, [], reviewFailures.join('\n'));
 
 
+
+// ---------------------------------------------------------------------
+// 0.4.9: windowed SEND.  One call carries the whole buffer: segments of the
+// peer's MSS (an even count of equal ones when the natural count is odd),
+// up to four of them in flight, go-back-N on a timeout, persist on a closed
+// window.  A sink peer checks the stream byte for byte and the geometry.
+// ---------------------------------------------------------------------
+const wideSend = (extra = {}) => ({ fn: 6, de: 'WIDEPAY', ix: WIDEPAY_LEN, ...extra });
+const wideBytes = (r, n = WIDEPAY_LEN) =>
+  Buffer.from(Array.from({ length: n }, (_, i) => { const a = r.symbols.WIDEPAY + i; return (a + (a >> 8)) & 255; }));
+// ack: 'now' | 'pair' (Windows: every 2nd segment, else 200 ms) |
+// 'linux' (more than one MSS unACKed, else 40 ms) | number (every ACK N ms late).
+// lose: arrival indexes (0-based, data segments only) dropped without a word.
+function sink(opts = {}) {
+  const st = { segs: [], got: [], expect: 0, base: undefined, acked: 0, win: opts.window ?? 2680,
+    beyond: 0, maxFlight: 0, arrivals: 0, unacked: 0, pairs: 0, gen: 0, high: 0, fin: false };
+  const fn = ({ card, seg, emit }) => {
+    if (seg.flags & 1) { emit({ flags: opts.finBack ? 17 : 16, ack: (seg.seq + 1) >>> 0 }); st.fin = true; return; }
+    if (!seg.payload.length) return;
+    st.base ??= seg.seq;
+    const off = (seg.seq - st.base) >>> 0, len = seg.payload.length, idx = st.arrivals++;
+    st.segs.push({ off, len, ms: card.currentMs });
+    if (off + len > st.acked + st.win) st.beyond++;
+    st.high = Math.max(st.high, off + len);
+    st.maxFlight = Math.max(st.maxFlight, st.high - st.acked);
+    const ackNow = () => { st.unacked = 0; st.pairs = 0; st.gen++; st.acked = st.expect;
+      emit({ flags: 16, ack: (st.base + st.expect) >>> 0, window: st.win }); };
+    if ((opts.lose || []).includes(idx)) return;
+    if (off > st.expect || off + len <= st.expect) { ackNow(); return; }   // hole or duplicate
+    st.got.push(Buffer.from(seg.payload).subarray(st.expect - off));
+    st.unacked += off + len - st.expect; st.expect = off + len;
+    const ack = opts.ack ?? 'now';
+    if (ack === 'now') ackNow();
+    else if (typeof ack === 'number') {
+      const at = st.expect;
+      card.schedule(ack, buildTcpSegment(seg._t, { flags: 16, seq: seg._t.serverSeq, ack: (st.base + at) >>> 0, window: st.win }));
+      card.scheduleCallback(ack, () => { st.acked = Math.max(st.acked, at); });
+    } else {
+      const now = ack === 'pair' ? ++st.pairs >= 2 : st.unacked > (opts.mss ?? 536);
+      if (now) ackNow();
+      else { const gen = st.gen; card.scheduleCallback(ack === 'pair' ? 200 : 40, () => { if (gen === st.gen && st.unacked) ackNow(); }); }
+    }
+  };
+  return { st, setup: peer((ctx) => { ctx.seg._t = ctx.t; fn(ctx); }, opts) };
+}
+const sendTimes = r => {
+  const starts = r.events.filter(x => x.label === 'UNET.F_SEND');
+  const ends = r.events.filter(x => x.label === 'UNET.F_SEND:return');
+  return starts.map((s, i) => ({ ms: ends[i].ms - s.ms, cycles: ends[i].cycles - s.cycles }));
+};
+const sizes = st => st.segs.map(x => x.len);
+
+for (const dllWindow of [1, 2]) {
+  // Segment geometry follows the peer's MSS option, clamped to 64..1460.
+  for (const [mss, synOptions, n, expect] of [
+    [1460, undefined, WIDEPAY_LEN, Array(4).fill(1024)],          // 3 natural -> 4 equal
+    [9000, undefined, WIDEPAY_LEN, Array(4).fill(1024)],          // clamped to 1460
+    [536, undefined, WIDEPAY_LEN, [...Array(7).fill(536), 344]],  // 8 natural: kept
+    [undefined, undefined, WIDEPAY_LEN, [...Array(7).fill(536), 344]], // no option: 536
+    [1460, [1, 1, 4, 2, 2, 4, 5, 180, 1, 3, 3, 7], WIDEPAY_LEN, Array(4).fill(1024)], // NOPs, SACK-perm, WS
+    [40, undefined, 640, Array(10).fill(64)],                     // clamped up to 64
+    [536, undefined, 1200, Array(4).fill(300)],                   // 3 natural -> 4 equal
+    [1460, undefined, 1460, [1460]],                              // one segment
+  ]) {
+    for (const slice of [0, 50]) {
+      const { st, setup } = sink({ mss, synOptions });
+      const r = probe([init, connect(), sendslice(slice), wideSend({ ix: n, untilSettled: true }), close(0)],
+        dllScenario(), setup, dllWindow);
+      const tag = `WIN${dllWindow} mss=${mss} opts=${!!synOptions} n=${n} slice=${slice}`;
+      const done = r.results.findIndex((x, i) => i >= 3 && x.a !== 15);
+      assert.strictEqual(r.results[done].a, 0, tag);
+      assert.strictEqual(r.results[done].de, n, tag);
+      assert.deepStrictEqual(sizes(st), expect, tag);
+      assert.deepStrictEqual(Buffer.concat(st.got), wideBytes(r, n), tag);
+      assert.strictEqual(st.beyond, 0, `${tag}: data past the peer window`);
+      if (!slice) assert.ok(r.results.every(x => x.a !== 15), tag);
+      if (slice) assert.ok(sendTimes(r).every(x => x.cycles < 210000), `${tag}: SENDSLICE call over 10 ms of CPU`);
+      checkProbe(r);
+    }
+  }
+
+  // Delayed-ACK peers acknowledge the even split at once; a peer that delays
+  // every ACK costs one delay per call, not one per segment.
+  for (const [ack, maxMs] of [['pair', 40], ['linux', 40], ['now', 40], [200, 260]]) {
+    const { st, setup } = sink({ mss: 1460, ack, window: 8192 });   // the whole call fits
+    const r = probe([init, connect(), wideSend(), wideSend(), close(0)], dllScenario(), setup, dllWindow);
+    const tag = `WIN${dllWindow} ack=${ack}`;
+    assert.strictEqual(r.results[2].de, WIDEPAY_LEN, tag);
+    assert.strictEqual(r.results[3].de, WIDEPAY_LEN, tag);
+    assert.ok(sendTimes(r).every(x => x.ms <= maxMs), `${tag}: ${JSON.stringify(sendTimes(r))}`);
+    if (ack !== 'now') assert.ok(st.maxFlight > 1024, `${tag}: only one segment in flight`);
+    assert.ok(st.maxFlight <= 4096, tag);
+    assert.deepStrictEqual(Buffer.concat(st.got), Buffer.concat([wideBytes(r), wideBytes(r)]), tag);
+    checkProbe(r);
+  }
+
+  // A lost segment (first, middle, last, two in a row) is resent from the
+  // acknowledged point after one timeout; nothing acknowledged goes again.
+  for (const lose of [[0], [1], [3], [1, 2], [0, 4]]) {
+    const { st, setup } = sink({ mss: 1460, lose, window: 8192 });
+    const r = probe([init, connect(), wideSend(), close(0)], dllScenario(), setup, dllWindow);
+    const tag = `WIN${dllWindow} lose=${lose}`;
+    assert.strictEqual(r.results[2].a, 0, tag);
+    assert.strictEqual(r.results[2].de, WIDEPAY_LEN, tag);
+    assert.deepStrictEqual(Buffer.concat(st.got), wideBytes(r), tag);
+    const t = sendTimes(r)[0].ms;
+    assert.ok(t >= 900 && t <= 1100 * lose.length + 100, `${tag}: ${t} ms`);
+    // Go-back-N restarts exactly at the first lost offset.
+    const resent = st.segs.find(x => x.ms - st.segs[0].ms >= 900);
+    assert.strictEqual(st.segs.findIndex(x => x === resent), 4, `${tag}: not all four in flight`);
+    assert.strictEqual(resent.off, 1024 * lose[0], tag);
+    checkProbe(r);
+  }
+
+  { // Partial ACK inside a segment: resend from the acknowledged byte.
+    let base, kept = false;
+    const got = [];
+    const r = probe([init, connect(), wideSend(), close(0)], dllScenario(), peer(({ seg, emit }) => {
+      if (seg.flags & 1) { emit({ flags: 16, ack: (seg.seq + 1) >>> 0 }); return; }
+      if (!seg.payload.length) return;
+      base ??= seg.seq;
+      const off = (seg.seq - base) >>> 0, have = got.reduce((n, b) => n + b.length, 0);
+      if (!kept && off === 1024) {                 // keep 500 bytes of segment 2
+        kept = true; got.push(Buffer.from(seg.payload).subarray(0, 500));
+        emit({ flags: 16, ack: (base + 1524) >>> 0 }); return;
+      }
+      if (off !== have) { emit({ flags: 16, ack: (base + have) >>> 0 }); return; }
+      got.push(Buffer.from(seg.payload));
+      emit({ flags: 16, ack: (base + have + seg.payload.length) >>> 0 });
+    }, { mss: 1460 }), dllWindow);
+    assert.strictEqual(r.results[2].a, 0);
+    assert.strictEqual(r.results[2].de, WIDEPAY_LEN);
+    assert.deepStrictEqual(Buffer.concat(got), wideBytes(r));
+    const data = tcpOf(r).filter(x => x.payload.length);
+    assert.strictEqual((data[4].seq - data[0].seq) >>> 0, 1524, 'retransmission did not start at the partial ACK');
+    checkProbe(r);
+  }
+
+  { // The window closes with data in flight: what crossed is dropped, then
+    // only one-octet probes until it reopens, then the rest from the edge.
+    let base, accepted = 0, closedAt, reopen;
+    const got = [];
+    const r = probe([init, connect(), wideSend(), close(0)], dllScenario(), peer(({ card, seg, emit }) => {
+      if (seg.flags & 1) { emit({ flags: 16, ack: (seg.seq + 1) >>> 0 }); return; }
+      if (!seg.payload.length) return;
+      base ??= seg.seq;
+      const off = (seg.seq - base) >>> 0;
+      if (closedAt === undefined) {
+        if (off !== accepted) return;
+        got.push(Buffer.from(seg.payload)); accepted += seg.payload.length;
+        if (accepted >= 2048) { closedAt = card.currentMs; reopen = closedAt + 2500; }
+        emit({ flags: 16, ack: (base + accepted) >>> 0, window: closedAt === undefined ? 2680 : 0 });
+        return;
+      }
+      if (card.currentMs <= closedAt) return;                      // was already in flight
+      if (card.currentMs < reopen) {
+        assert.strictEqual(seg.payload.length, 1, 'data sent into a closed window');
+        emit({ flags: 16, ack: (base + accepted) >>> 0, window: 0 });
+        return;
+      }
+      assert.strictEqual(off, accepted, 'hole or repeat after the window reopened');
+      got.push(Buffer.from(seg.payload)); accepted += seg.payload.length;
+      emit({ flags: 16, ack: (base + accepted) >>> 0, window: 2680 });
+    }, { mss: 1460 }), dllWindow);
+    assert.strictEqual(r.results[2].a, 0);
+    assert.strictEqual(r.results[2].de, WIDEPAY_LEN);
+    assert.deepStrictEqual(Buffer.concat(got), wideBytes(r));
+    assert.ok(tcpOf(r).filter(x => x.payload.length === 1).length >= 2, 'no persist probes');
+    checkProbe(r);
+  }
+
+  // Peer FIN while segments are in flight.  Half-close: the peer still
+  // acknowledges the rest, SEND completes.  Closing peer: it never does,
+  // and SEND ends with NERR_CLOSED after one timeout, without resending --
+  // and, at MSS 536 where more is left to send, without sending anything
+  // new after the FIN: a closed socket would answer with RST, and RST
+  // discards the response the FIN came with.
+  for (const [halfClose, mss] of [[true, 1460], [false, 1460], [true, 536], [false, 536]]) {
+    let base, fin = false, finMs, resentAfterFin = 0;
+    const response = Buffer.from('early response');
+    const got = [];
+    const r = probe([init, connect(), wideSend(), { fn: 9 }, recv(), close(0)], dllScenario(), peer(({ card, seg, t, emit }) => {
+      if (seg.flags & 1) { emit({ flags: 16, seq: (t.serverSeq + response.length + 1) >>> 0, ack: (seg.seq + 1) >>> 0 }); return; }
+      if (!seg.payload.length) return;
+      base ??= seg.seq;
+      const off = (seg.seq - base) >>> 0, have = got.reduce((n, b) => n + b.length, 0);
+      // Resent after the FIN, or new: past the four segments in flight then.
+      if (fin && (card.currentMs > finMs + 1 || off >= 4 * got[0].length)) resentAfterFin++;
+      if (off !== have) return;
+      if (!fin) {
+        got.push(Buffer.from(seg.payload)); fin = true; finMs = card.currentMs;
+        emit({ flags: 25, ack: (base + have + seg.payload.length) >>> 0, payload: response });
+      } else if (halfClose) {
+        got.push(Buffer.from(seg.payload));
+        emit({ flags: 16, seq: (t.serverSeq + response.length + 1) >>> 0, ack: (base + have + seg.payload.length) >>> 0 });
+      }
+    }, { mss }), dllWindow);
+    const tag = `WIN${dllWindow} FIN halfClose=${halfClose} mss=${mss}`;
+    if (halfClose) {
+      assert.strictEqual(r.results[2].a, 0, tag);
+      assert.strictEqual(r.results[2].de, WIDEPAY_LEN, tag);
+      assert.deepStrictEqual(Buffer.concat(got), wideBytes(r), tag);
+    } else {
+      assert.strictEqual(r.results[2].a, 7, tag);
+      assert.strictEqual(r.results[2].de, mss === 1460 ? 1024 : 536, tag);
+      assert.strictEqual(resentAfterFin, 0, `${tag}: data sent into a closing stream`);
+    }
+    assert.deepStrictEqual(r.results[4].data, response, tag);
+    checkProbe(r);
+  }
+
+  { // RST with segments in flight ends SEND at once with the confirmed count.
+    let base, n = 0;
+    const r = probe([init, connect(), wideSend(), close(0)], dllScenario(), peer(({ seg, emit }) => {
+      if (!seg.payload.length) return;
+      base ??= seg.seq;
+      if (++n === 1) emit({ flags: 16, ack: (base + seg.payload.length) >>> 0 });
+      else if (n === 2) emit({ flags: 20, ack: (base + 1024) >>> 0 });
+    }, { mss: 1460 }), dllWindow);
+    assert.notStrictEqual(r.results[2].a, 0);
+    assert.strictEqual(r.results[2].de, 1024);
+    const t = sendTimes(r)[0].ms;
+    assert.ok(t < 100, `RST waited ${t} ms`);
+    checkProbe(r);
+  }
+
+  { // Passive open: the MSS comes from the peer's SYN.
+    const t = { clientMac: Buffer.from('028019112233', 'hex'), clientIp: Buffer.from([192, 168, 7, 2]), clientPort: 9000,
+      serverMac: Buffer.from('aabbccddee01', 'hex'), serverIp: Buffer.from([192, 168, 7, 1]), serverPort: 54321,
+      serverSeq: 0x40000000, clientNext: 0 };
+    const listen = { fn: 18, de: 9000, after: ({ card }) => {
+      card.schedule(1, buildTcpSegment(t, { flags: 2, seq: t.serverSeq, ack: 0, window: 8000, options: [1, 1, 2, 4, 0, 100, 1, 0] }));
+    } };
+    const segs = [];
+    let base;
+    const r = probe([init, listen, recv(), wideSend({ de: 'BIGPAY', ix: 1200 }), close(0)], dllScenario(), card => {
+      card.onTransmit = frame => {
+        const seg = parseTcpSegment(frame);
+        if (!seg) { respond(frame, card, { responders: { arp: arpToServer } }); return; }
+        if (seg.flags === 18) {
+          t.clientNext = (seg.seq + 1) >>> 0;
+          card.schedule(1, buildTcpSegment(t, { flags: 16, seq: (t.serverSeq + 1) >>> 0, ack: t.clientNext, window: 8000 }));
+        } else if (seg.payload.length || (seg.flags & 1)) {
+          if (seg.payload.length) { base ??= seg.seq; segs.push(seg); }
+          t.clientNext = (seg.seq + seg.payload.length + ((seg.flags & 1) ? 1 : 0)) >>> 0;
+          card.schedule(1, buildTcpSegment(t, { flags: 16, seq: (t.serverSeq + 1) >>> 0, ack: t.clientNext, window: 8000 }));
+        }
+      };
+    }, dllWindow);
+    assert.strictEqual(r.results[3].a, 0);
+    assert.strictEqual(r.results[3].de, 1200);
+    assert.deepStrictEqual(segs.map(x => x.payload.length), Array(12).fill(100));
+    assert.deepStrictEqual(Buffer.concat(segs.map(x => Buffer.from(x.payload))), Buffer.from(Array.from({ length: 1200 }, (_, i) => (r.symbols.BIGPAY + i) & 255)));
+    checkProbe(r);
+  }
+
+  for (const owner of [0, 1]) { // NERR_AGAIN with data in flight, then CLOSE aborts it.
+    const r = probe([init, connect(owner), sendslice(50), wideSend({ a: owner }), wideSend({ a: owner }), close(owner)],
+      dllScenario(), peer(() => {}, { mss: 1460 }), dllWindow);
+    assert.strictEqual(r.results[3].a, 15);
+    assert.strictEqual(r.results[4].a, 15);
+    assert.strictEqual(r.results[4].de, 0);
+    assert.strictEqual(r.results[5].a, 0);
+    const tcp = tcpOf(r);
+    assert.ok(tcp.filter(x => x.payload.length).length >= 2, 'nothing in flight before CLOSE');
+    assert.ok(tcp.some(x => x.flags & 4), 'CLOSE of a suspended SEND did not reset');
+    assert.ok(!tcp.some(x => x.flags & 1), 'CLOSE of a suspended SEND sent FIN');
+    checkProbe(r);
+  }
+}
+
+// UNETTEST -s KB [CHUNK]: the send benchmark used on MAME and hardware.
+// The stream is (i + (i >> 8)) & 255 restarting at every CHUNK.
+for (const [args, total, chunk] of [['-s 9 192.168.7.1 8080', 9216, 2048], ['-s 5 3000 192.168.7.1 8080', 5120, 3000]]) {
+  const { st, setup } = sink({ mss: 1460, finBack: true, window: 8192 });
+  const r = run('UNETTEST', args, dllScenario({ responders: { arp: arpToServer, icmp: {} },
+    cpuProbes: { 0x8100: ({ card }) => setup(card) } }));
+  assert.strictEqual(r.exitCode, 0, r.output);
+  assert.match(r.output, new RegExp(`send: ${total / 1024} KB acknowledged in \\d+ s`));
+  const want = Buffer.from(Array.from({ length: total }, (_, n) => { const i = n % chunk; return (i + (i >> 8)) & 255; }));
+  assert.deepStrictEqual(Buffer.concat(st.got), want, args);
+  assert.ok(st.fin, 'CLOSE did not send FIN');
+  count();
+}
+{ // -s rejects a zero size and an oversized chunk.
+  for (const args of ['-s 0 192.168.7.1 8080', '-s 4 3073 192.168.7.1 8080', '-s']) {
+    const r = run('UNETTEST', args, {});
+    assert.strictEqual(r.exitCode, 1, args);
+    count();
+  }
+}
+
+// ---------------------------------------------------------------------
+// 0.4.9: direct receive.  While RECV waits, an in-order TCP segment of the
+// selected channel's peer with a plain 20-byte header is read from the card
+// straight into the caller's buffer; anything else takes the classic path
+// through RX_BUF.  A streaming source checks the stream byte for byte, and
+// counts the split-read decisions to prove which path carried the bytes.
+// The opening window update of a RECV goes out only when it advertises more
+// than the last ACK did, so a stream sees no pure duplicate ACK.
+// ---------------------------------------------------------------------
+const streamByte = i => (i * 7 + (i >> 8) + 3) & 255;
+const streamBytes = n => Buffer.from(Array.from({ length: n }, (_, i) => streamByte(i)));
+// opts: mss (ignore the client's 536), options:Set (12-byte TS option on those
+// indexes), overlap:Set (resend 200 bytes already ACKed in front of new data),
+// swap:Set (segment k arrives after k+1), lose:Set (dropped once), finWith
+// (FIN rides on the last data segment), rstAt (RST instead of segment k),
+// foreignAt (a 300-byte segment for the second channel goes out with k),
+// pauseAfter (80 ms of silence after segment k).
+function source(total, opts = {}) {
+  const st = { sent: 0, acked: 0, win: 0, idx: 0, dupAcks: 0, last: null, rto: 0, data: 0, finSent: false,
+    started: false, progressMs: 0, timer: false, lost: new Set(), foreign: Buffer.from(Array.from({ length: 300 }, (_, i) => 255 - (i & 127))) };
+  const sessions = {};
+  const setup = card => {
+    card.onTransmit = frame => {
+      const seg = parseTcpSegment(frame);
+      if (!seg) { respond(frame, card, { responders: { arp: arpToServer } }); return; }
+      if (seg.flags === 2) {
+        const t = sessions[seg.dstPort] = { clientMac: seg.sourceMac, clientIp: seg.sourceIp, clientPort: seg.srcPort,
+          serverMac: seg.destMac, serverIp: seg.destIp, serverPort: seg.dstPort, isn: 0x2468ace0, clientNext: (seg.seq + 1) >>> 0,
+          clientMss: seg.mss ?? 536 };
+        card.schedule(1, buildTcpSegment(t, { flags: 18, seq: t.isn, ack: t.clientNext, window: 8192, mss: 1460 }));
+        return;
+      }
+      const t = sessions[seg.dstPort];
+      if (!t) return;
+      const out = (o, delay = 1) => card.schedule(delay, buildTcpSegment(t, { window: 8192, ack: t.clientNext, ...o }));
+      if (seg.flags & 1) { t.clientNext = (seg.seq + seg.payload.length + 1) >>> 0; out({ flags: 17, seq: (t.isn + 1 + (t.serverPort === 8080 ? total + 1 : 300)) >>> 0 }); return; }
+      if (seg.flags & 4) return;
+      if (seg.payload.length) t.clientNext = (seg.seq + seg.payload.length) >>> 0;
+      if (t.serverPort !== 8080) return;
+      const base = (t.isn + 1) >>> 0;
+      const pure = !seg.payload.length && !(seg.flags & 7);
+      if (pure && st.last && seg.ack === st.last.ack && seg.window === st.last.window) st.dupAcks++;
+      st.last = { ack: seg.ack, window: seg.window };
+      if (seg.payload.length) st.started = true;
+      const acked = (seg.ack - base) >>> 0;
+      if (acked <= total + 1 && acked > st.acked) { st.acked = Math.min(acked, total); st.progressMs = card.currentMs; }
+      st.win = seg.window;
+      const emit = () => {
+        const mss = opts.mss ?? t.clientMss;
+        while (st.started && st.sent < total && st.rstAt !== true && !(card.currentMs < st.pausedUntil)) {
+          const k = st.idx;
+          let from = st.sent;
+          if (opts.overlap?.has(k) && !st.lost.has(`o${k}`) && from >= 200) { st.lost.add(`o${k}`); from -= 200; }
+          // Like a real sender: a segment shrinks to the usable window.
+          const size = Math.min(mss, total - from, st.win - (st.sent - st.acked) + (st.sent - from));
+          if (size <= 0 || from + size <= st.sent) break;
+          st.idx++;
+          if (k === opts.rstAt) { st.rstAt = true; out({ flags: 4, seq: (base + st.sent) >>> 0 }, 2); break; }
+          const last = from + size === total;
+          const o = { flags: last && opts.finWith ? 25 : 24, seq: (base + from) >>> 0, payload: [...streamBytes(from + size).subarray(from)],
+            ...(opts.options?.has(k) ? { options: [1, 1, 8, 10, 0, 0, 0, k, 0, 0, 0, 0] } : {}) };
+          if (last && opts.finWith) st.finSent = true;
+          st.sent = from + size;
+          st.data++;
+          if (k === opts.foreignAt && sessions[8081]) {
+            const f = sessions[8081];
+            card.schedule(1, buildTcpSegment(f, { flags: 24, seq: (f.isn + 1) >>> 0, ack: f.clientNext, window: 8192, payload: [...st.foreign] }));
+          }
+          if (opts.lose?.has(k) && !st.lost.has(k)) { st.lost.add(k); continue; }
+          out(o, opts.swap?.has(k) ? 3 : 1);
+          if (k === opts.pauseAfter) { st.pausedUntil = card.currentMs + 80; card.scheduleCallback(81, emit); break; }
+        }
+        if (st.acked >= total && !st.finSent) { st.finSent = true; out({ flags: 17, seq: (base + total) >>> 0 }); }
+      };
+      const before = st.data;
+      emit();
+      if (seg.payload.length && st.data === before && !st.finSent) out({ flags: 16, seq: (base + st.sent) >>> 0 });
+      if (!st.timer && st.started) {
+        st.timer = true;
+        const rto = () => {
+          if (st.acked >= total || st.rstAt === true) return;
+          if (card.currentMs - st.progressMs >= 100 && st.sent > st.acked) { st.rto++; st.sent = st.acked; st.progressMs = card.currentMs; emit(); }
+          card.scheduleCallback(25, rto);
+        };
+        card.scheduleCallback(25, rto);
+      }
+    };
+  };
+  return { st, setup };
+}
+const recvN = (size, n, a = 0, iy = 10) => Array.from({ length: n }, () => ({ fn: 7, a, de: 'BUFFER', ix: size, iy }));
+const SPLIT = ['UNET.RX_SPLIT_DEST', 'UNET.RX_SPLIT_DEST.whole'];
+const streamRun = (total, buf, opts, dllWindow, extra = {}) => {
+  const { st, setup } = source(total, opts);
+  const recvs = extra.recvs ?? recvN(buf, Math.ceil(total / Math.min(buf, 536)) + 8);
+  const head = extra.head ?? [init, connect(), send()];
+  const tail = extra.tail ?? [close(0)];
+  const r = probe([...head, ...recvs, ...tail], dllScenario({ countLabels: SPLIT }), setup, dllWindow);
+  const own = r.results.slice(head.length, head.length + recvs.length);
+  const got = Buffer.concat(own.filter((v, i) => (v.a === 0 || v.a === 7) && recvs[i].a === (extra.channel ?? 0)).map(v => v.data));
+  const direct = r.labelCounts[SPLIT[0]] - r.labelCounts[SPLIT[1]];
+  return { r, st, got, own, direct };
+};
+
+for (const dllWindow of [1, 2]) {
+  // Clean streams: byte-exact, mostly direct, no pure duplicate ACK.
+  for (const [buf, mss] of [[2144, undefined], [2048, undefined], [1000, undefined], [600, undefined], [2144, 1460], [2048, 1460]]) {
+    const total = 12000;
+    const tag = `WIN${dllWindow} buf=${buf} mss=${mss ?? 'client'}`;
+    const { r, st, got, own, direct } = streamRun(total, buf, { mss }, dllWindow);
+    assert.deepStrictEqual(got, streamBytes(total), `${tag}: stream`);
+    assert.ok(own.some(v => v.a === 7), `${tag}: FIN not reported`);
+    const fin = own.findIndex(v => v.a === 7);   // then NERR_STATE: the channel is gone
+    assert.ok(own.every((v, i) => i < fin ? v.a === 0 : i === fin || v.a === 11), `${tag}: RECV status ${own.map(v => v.a)}`);
+    assert.ok(own.every(v => v.de <= buf || v.a !== 0), `${tag}: RECV overran the caller buffer`);
+    assert.strictEqual(st.dupAcks, 0, `${tag}: pure duplicate ACKs`);
+    assert.strictEqual(st.rto, 0, `${tag}: source had to retransmit`);
+    // Every segment that fits the room left in the buffer goes direct; a
+    // 1460-byte segment never fits a 600-byte caller and some cross the end.
+    if (mss === undefined && buf >= 2048) assert.ok(direct >= st.data * 0.6, `${tag}: only ${direct} of ${st.data} segments direct`);
+    if (mss === undefined && buf === 2144) assert.ok(direct >= st.data - 2, `${tag}: only ${direct} of ${st.data} segments direct`);
+    checkProbe(r);
+  }
+
+  // Classic path where it must be taken; the stream still arrives intact.
+  for (const [name, opts, check] of [
+    ['options', { options: new Set([1, 2, 5]) }, x => assert.ok(x.direct <= x.st.data - 3)],
+    ['overlap', { overlap: new Set([3, 8]) }, () => {}],
+    ['swap', { swap: new Set([2, 9]) }, () => {}],
+    ['lose', { lose: new Set([4]) }, x => assert.ok(x.st.rto >= 1)],
+    ['fin-with-data', { finWith: true }, () => {}],
+    ['hostile-mss+options', { mss: 1460, options: new Set([0, 3]) }, () => {}],
+  ]) {
+    const total = 8000;
+    const tag = `WIN${dllWindow} ${name}`;
+    const x = streamRun(total, 2144, opts, dllWindow, { recvs: recvN(2144, 60, 0, 20) });
+    assert.deepStrictEqual(x.got, streamBytes(total), `${tag}: stream`);
+    assert.ok(x.own.some(v => v.a === 7), `${tag}: FIN not reported`);
+    assert.ok(x.direct >= 1, `${tag}: direct path never used`);
+    check(x);
+    checkProbe(x.r);
+  }
+
+  { // RST in the middle: the bytes before it are delivered, then an error.
+    const tag = `WIN${dllWindow} rst`;
+    const x = streamRun(8000, 2144, { rstAt: 6 }, dllWindow, { tail: [] });
+    assert.deepStrictEqual(x.got, streamBytes(x.got.length), `${tag}: prefix`);
+    assert.strictEqual(x.got.length, 536 * 6, `${tag}: data before RST`);
+    assert.ok(x.own.some(v => v.a === 7), `${tag}: RST not reported`);
+    checkProbe(x.r);
+  }
+
+  { // A segment for the other channel arrives during channel 0's RECV: it
+    // goes to channel 1's queue, never into channel 0's caller buffer.
+    const tag = `WIN${dllWindow} foreign`;
+    const total = 8000;
+    const recvs = [...recvN(2144, 30), { fn: 7, a: 1, de: 'BUFFER', ix: 1513, iy: 10 }];
+    const x = streamRun(total, 2144, { foreignAt: 3 }, dllWindow,
+      { head: [init, connect(), connect(1), send()], recvs, tail: [close(0), close(1)] });
+    assert.deepStrictEqual(x.got, streamBytes(total), `${tag}: channel 0 stream`);
+    const ch1 = x.own[x.own.length - 1];
+    assert.strictEqual(ch1.a, 0, tag);
+    assert.deepStrictEqual(ch1.data, x.st.foreign, `${tag}: channel 1 data`);
+    checkProbe(x.r);
+  }
+
+  { // Idle calls -- polls with IY=0 and waits that time out while the
+    // source is silent -- must not repeat the last ACK: a BSD peer answers a
+    // pure duplicate ACK with a retransmission.
+    const tag = `WIN${dllWindow} poll`;
+    const total = 8000;
+    const recvs = Array.from({ length: 40 }, () => [recvN(2144, 1, 0, 5)[0], ...recvN(2144, 3, 0, 0)]).flat();
+    const x = streamRun(total, 2144, { pauseAfter: 5 }, dllWindow, { recvs });
+    assert.ok(x.own.filter(v => v.a === 0 && v.de === 0).length >= 10, `${tag}: no idle calls`);
+    assert.deepStrictEqual(x.got, streamBytes(total), `${tag}: stream`);
+    assert.strictEqual(x.st.dupAcks, 0, `${tag}: pure duplicate ACKs`);
+    checkProbe(x.r);
+  }
+}
 
 // Independent work quantum: first TX yields even with an immediate peer ACK.
 // RECV/STATUS between calls must preserve the transaction in either window.

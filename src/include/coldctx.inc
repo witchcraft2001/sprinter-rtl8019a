@@ -1,92 +1,80 @@
 ; ======================================================
-; coldctx.inc -- shared field layout for the WIN0-cold-code parameter
-; block, agreed between src/dll/unetrtl.asm (which builds the block
-; once, in its own relocatable data area, and passes its address as
-; IX to WIN0COLD.RUN) and src/dll/unetrtl_cold.asm (which reads it
-; via +offset from IX -- the cold blob never touches an absolute
-; address of the main DLL image directly, only via pointers handed
-; to it in this block or in registers at call time, since the two
-; are assembled and relocated independently).
+; coldctx.inc -- the contract between UNETRTL.DLL's resident resolver
+; loop (src/dll/unetrtl.asm, RUN_JOB) and its WIN0 cold overlay
+; (src/dll/unetrtl_cold.asm, JOB_STEP).  The two images are assembled
+; and relocated independently, so the cold blob never uses an absolute
+; address of the main DLL image: it reaches the resident data only
+; through the pointers in COLD_CTX (a static, relocated DW table in the
+; DLL image, passed as IX) and the job block those pointers name.
+; Literal offsets only, never a computed difference of two addresses
+; (this project's relocation rule -- see AGENTS.md).
 ;
-; This block carries the handful of pointers reused across MULTIPLE
-; cold functions (TX_BUF/OUR_MAC/OUR_IP/CHECKSUM for the frame
-; builders; RX_HDR/RX_BUF/READ_PACKET/ANSWER_REQUEST for the
-; WAIT_ARP/WAIT_DNS/WAIT_REPLY drain functions); anything specific to
-; one call (a hostname pointer, resolve_lib's or icmp_lib's own BSS
-; base) rides in registers instead, computed by the hot caller with
-; an ordinary "LD reg,label" right before the call -- that
-; instruction is just as relocatable as any other, so there is no
-; need to pre-stage it here.  Literal offsets only, never a computed
-; difference of two addresses (this project's relocation rule -- see
-; AGENTS.md).
+; Division of labour.  The cold page holds the whole resolver: literal
+; IPv4 parse, next-hop choice, ARP and DNS retries, DNS reply parsing
+; and the PING echo.  It is a state machine: every call handles one
+; event and answers with one action.  The resident loop keeps what the
+; cold page cannot do with DSS/BIOS unreachable and the RST vectors
+; gone: environment reads (NETENV.GET_IP), the 1 ms tick and the
+; cancel-key poll (TICK_AND_CHECK_KEY), and RING_HAS_PACKET.
 ;
 ; RING_HAS_PACKET is deliberately NOT reachable from cold code: on a
 ; truly empty ring with ISR.OVW latched it calls RECOVER_OVERFLOW,
-; which does ISA_CLOSE (unconditional EI if the caller had interrupts
-; enabled) / DELAY / ISA_OPEN in a poll loop.  If that EI fired while
-; WIN0COLD.RUN still has PAGE0 mapped to this cold blob, an interrupt
-; landing in that instant would vector into cold-blob bytes instead
-; of the real Z80 interrupt entry -- worse than the ISA-window hazard
-; this project's ISA_OPEN/ISA_CLOSE discipline already guards against,
-; since it corrupts the interrupt path itself.  The hot caller always
-; calls the real RING_HAS_PACKET itself (so any needed overflow
-; recovery runs hot, PAGE0 normal) and only enters a cold DRAIN
-; function once a frame is already confirmed present.
+; which does ISA_CLOSE (EI if the caller had interrupts enabled) /
+; DELAY / ISA_OPEN.  If that EI fired while WIN0COLD.RUN still has
+; PAGE0 mapped to the cold blob, an interrupt would vector into cold
+; bytes instead of the real Z80 interrupt entry.  The resident loop
+; calls RING_HAS_PACKET itself and raises EV_FRAME only once a frame is
+; confirmed present; the cold side then reads exactly that one frame
+; through the hot READ_PACKET.
 ; ======================================================
 
 	IFNDEF	_COLDCTX_INC
 	DEFINE	_COLDCTX_INC
 
-; ---- offsets within the COLD_CTX block itself ----
-CCTX_TX_BUF		EQU 0		; DW: &@MAIN.TX_BUF
-CCTX_OUR_MAC		EQU 2		; DW: &@MAIN.OUR_MAC
-CCTX_OUR_IP		EQU 4		; DW: &@MAIN.OUR_IP
-CCTX_CHECKSUM		EQU 6		; DW: &@UTIL.CHECKSUM
-CCTX_RX_HDR		EQU 8		; DW: &@MAIN.RX_HDR
-CCTX_RX_BUF		EQU 10		; DW: &@MAIN.RX_BUF
-CCTX_READ_PACKET	EQU 12		; DW: &@RTL.READ_PACKET
-CCTX_ANSWER_REQUEST	EQU 14		; DW: &@ARP.ANSWER_REQUEST
-CCTX_PARSE_DEC_BYTE	EQU 16		; DW: &@UTIL.PARSE_DEC_BYTE
-CCTX_SIZE		EQU 18
+; ---- COLD_CTX: pointers into the resident image (DW each) ----
+CCTX_TX_BUF		EQU 0		; &MAIN.TX_BUF; RX_HDR = +60, RX_BUF = +64
+CCTX_OUR_IP		EQU 2		; &MAIN.OUR_IP; OUR_MAC = +4
+CCTX_READ_PACKET	EQU 4		; &RTL.READ_PACKET
+CCTX_ANSWER_REQUEST	EQU 6		; &ARP.ANSWER_REQUEST
+CCTX_JOB		EQU 8		; &job block (below)
+CCTX_SIZE		EQU 10
 
-; RX_BUF_SIZE mirrors unetrtl.asm's MODULE MAIN RX_BUF_SIZE literally
-; (the cold blob is a separate assembly and cannot see that EQU) --
-; if that value ever changes, this one must change with it.
+; Mirrors MODULE MAIN's RX_BUF_SIZE in unetrtl.asm (the cold blob is a
+; separate assembly and cannot see that EQU).
 RX_BUF_SIZE_LIT		EQU 1514
 
-; ---- offsets from a passed &RESOLVE_DNS_IP (resolve_lib's BSS base),
-; mirroring src/include/memmap.inc's RESOLVE_* block exactly.  Only
-; the fields the cold DNS/ARP builders need are listed here. ----
-RSBO_DNS_IP		EQU 0x00	; 4
-RSBO_NEXT_HOP_IP	EQU 0x04	; 4
-RSBO_NEXT_HOP_MAC	EQU 0x08	; 6
-RSBO_NET_MASK		EQU 0x0E	; 4
-RSBO_NET_GW		EQU 0x12	; 4
-RSBO_HAS_MASK		EQU 0x16	; 1
-RSBO_HAS_GW		EQU 0x17	; 1
-RSBO_XID_HI		EQU 0x18	; 1
-RSBO_XID_LO		EQU 0x19	; 1
-RSBO_TIMEOUT_LEFT	EQU 0x1A	; 2
-RSBO_DNS_MSG_PTR	EQU 0x1E	; 2
-RSBO_DNS_MSG_LEN	EQU 0x20	; 2
+; ---- job block (resident BSS; the cold side mirrors it per call) ----
+JB_TIMEOUT		EQU 0		; 2: ticks left in the current wait
+JB_IP			EQU 2		; 4: out: resolved address
+JB_MAC			EQU 6		; 6: out: next-hop MAC (ROUTE, PING)
+JB_DNS			EQU 12		; 4: in: NET_DNS1
+JB_MASK			EQU 16		; 4: in: NET_MASK
+JB_GW			EQU 20		; 4: in: NET_GW
+JB_FLAGS		EQU 24		; 1: in: bit2 DNS1, bit1 MASK, bit0 GW present
+JB_PING			EQU 25		; 2: in: PING timeout (ms); out: RTT (ticks)
+JB_SIZE			EQU 27
 
-; ---- offsets from a passed &ICMPLIB_TARGET_IP (icmp_lib's BSS base),
-; mirroring memmap.inc's ICMPLIB_* block exactly. ----
-ICMBO_TARGET_IP		EQU 0x00	; 4
-ICMBO_TARGET_MAC	EQU 0x04	; 6
-ICMBO_SEQ		EQU 0x0A	; 2
-ICMBO_TIMEOUT_LEFT	EQU 0x0C	; 2
-ICMBO_PAYLOAD_LEN	EQU 0x0E	; 1
+; ---- events (B on entry to the cold step) ----
+JOB_RESOLVE		EQU 0		; start: name -> JB_IP
+JOB_ROUTE		EQU 1		; start: name -> JB_IP + JB_MAC
+JOB_PING		EQU 2		; start: ROUTE, then one ICMP echo
+EV_FRAME		EQU 3		; a frame is waiting in the NIC ring
+EV_TIMEOUT		EQU 4		; JB_TIMEOUT ran out
+EV_SENDFAIL		EQU 5		; RTL.SEND_FRAME refused the requested frame
 
-; ---- cold dispatch function codes (A on WIN0COLD.RUN entry) ----
-CFN_BUILD_ARP_REQUEST	EQU 0
-CFN_BUILD_DNS_QUERY	EQU 1
-CFN_PARSE_DNS_REPLY	EQU 2
-CFN_BUILD_ICMP_ECHO	EQU 3
-CFN_NEXT_HOP		EQU 4
-CFN_DRAIN_ARP		EQU 5
-CFN_DRAIN_DNS		EQU 6
-CFN_DRAIN_ICMP		EQU 7
-CFN_PARSE_LITERAL_IP	EQU 8
+; ---- cold step results ----
+; CF=1: failed, A = JOB_FAIL code below.
+; CF=0, A=0: done.
+; CF=0, A<>0: keep waiting; when BC<>0 first send BC bytes from TX_BUF
+;             (the cold step has already armed JB_TIMEOUT for that wait).
+FAIL_USAGE		EQU 1		; empty or invalid name
+FAIL_NO_DNS		EQU 2		; NET_DNS1 not set
+FAIL_NO_GW		EQU 3		; off-subnet and NET_GW not set
+FAIL_ARP		EQU 4		; ARP timeout, or a frame could not be sent
+FAIL_DNS_TIMEOUT	EQU 5
+FAIL_DNS_REPLY		EQU 6		; malformed reply / RCODE
+FAIL_CANCEL		EQU 7		; set by the resident loop
+FAIL_PING_TIMEOUT	EQU 8
+FAIL_PING_SEND		EQU 9
 
 	ENDIF

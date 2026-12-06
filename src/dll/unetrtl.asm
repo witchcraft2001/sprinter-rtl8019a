@@ -77,9 +77,10 @@
 	DEFINE	UTIL_NO_DELAY_MS	; DLL uses only the 1 ms and 2 ms primitives
 
 ; Library slices this DLL needs.  Deliberately NOT: USE_CMDL (the argv
-; machinery and DIE_USAGE's print-and-exit -- we take only the
-; USE_CMDL_PARSE slice, which resolve_lib needs for PARSE_IPV4),
-; USE_FILE, USE_UTIL_EXIT*, USE_DHCP, USE_NETCFG_LOAD.
+; machinery and DIE_USAGE's print-and-exit), USE_FILE, USE_UTIL_EXIT*,
+; USE_DHCP, USE_NETCFG_LOAD, and the resolver/PING libraries
+; (resolve_lib, dns_lib, icmp_lib): their DLL counterpart is the WIN0
+; cold overlay (src/dll/unetrtl_cold.asm) driven by RUN_JOB below.
 	DEFINE	USE_RTL_INIT_NORMAL
 	DEFINE	USE_RTL_SEND_FRAME
 	DEFINE	USE_RTL_WAIT_PTX
@@ -89,8 +90,6 @@
 	DEFINE	USE_ARP_BUILD_REQUEST
 	DEFINE	USE_ARP_ANSWER
 	DEFINE	USE_NETENV
-	DEFINE	USE_DNS
-	DEFINE	USE_RESOLVE
 	DEFINE	USE_TCP
 	DEFINE	USE_TCP_RELIABLE_SEND	; bounded per-MSS ACK wait + retransmit
 	DEFINE	USE_TCP_ASYNCSEND	; UNET_OPT_SENDSLICE / NERR_AGAIN
@@ -99,9 +98,7 @@
 	DEFINE	USE_TCP_LISTEN		; UNET_CAP_LISTEN passive open
 	DEFINE	USE_UDP
 	DEFINE	USE_UDP_MULTICHAN
-	DEFINE	USE_ICMP
 	DEFINE	USE_UTIL_FORMAT
-	DEFINE	USE_CMDL_PARSE		; resolve_lib calls CMDL.PARSE_IPV4
 	DEFINE	USE_UTIL_PARSE_DEC_BYTE
 	DEFINE	USE_UTIL_PARSE_HEX_BYTE
 
@@ -127,7 +124,6 @@ UNETRTL_CAPS	EQU UNET_CAP_TCP | UNET_CAP_UDP | UNET_CAP_RESOLVE | UNET_CAP_PING 
 UNET_CHANNELS	EQU 2
 MAX_HOST_LEN	EQU 128			; matches UNETESP; also bounds the
 MAX_PORT_LEN	EQU 15			; resolver's own scratch usage
-TCP_MSS		EQU 536			; SEND chunk size, hidden by the ABI
 ; Measured worst case: "RTL hw=0/#0300 st=NETINIT nerr=09 tcp=00
 ; res=00 tx=04/02/03/22" + NUL is 63 bytes (NETINIT/CONNECT/UDPOPEN/
 ; RESOLVE tie for the longest stage mnemonic at 7 chars; see ST_*
@@ -184,36 +180,39 @@ DLL_IMAGE_ORIGIN	EQU $
 ; LIBBSS therefore holds util/driver scratch (104 bytes), not a private
 ; 256-byte environment buffer. TCP data survives in the two 536-byte queues.
 ; Zero-copy TX needs 60 bytes for persistent TCP/UDP/ARP headers.
-; DNS, the fixed 32-byte PING and INIT scratch may borrow adjacent RX
-; storage only before polling frames. DNS rebuilds every retry from the
-; original name/XID; a received frame never supplies retransmit storage.
+; The resolver/PING job stages its host name there and the cold overlay
+; builds DNS/PING frames over it (plus adjacent RX storage) before polling
+; frames; INIT scratch borrows it too.  DNS rebuilds every retry from the
+; cold page's own copy of the name and XID; a received frame never
+; supplies retransmit storage.
 ; RX remains 1514 bytes for a maximum UDP datagram. No additional page is allocated
 ; for SEND/persist. CH_TCP holds both swap slices: 38 + 34 = 72 bytes;
 ; the advertised local receive window stays global outside those slices.
 BSS_LIB	EQU 0x0000	; 104 bytes
-BSS_RESOLVE	EQU 0x0068	; 41 bytes
-BSS_TCP	EQU 0x0091	; 76 bytes
-BSS_UDP	EQU 0x00DD	; 24 bytes
-BSS_ICMP	EQU 0x00F5	; 16 bytes
-BSS_OUR_IP	EQU 0x0105	; 4 bytes
-BSS_OUR_MAC	EQU 0x0109	; 6 bytes
-BSS_CANCELLED	EQU 0x010F	; 1 bytes
-BSS_LASTERR_FROZEN	EQU 0x0110	; 1 bytes
-BSS_LASTERR	EQU 0x0111	; 64 bytes
-BSS_TX_BUF	EQU 0x0151	; 60 bytes
-BSS_RX_HDR	EQU 0x018D	; 4 bytes
-BSS_RX_BUF	EQU 0x0191	; 1514 bytes
-BSS_CH_TCP	EQU 0x077B	; 72 bytes
-BSS_CH_UDP	EQU 0x07C3	; 24 bytes
-BSS_PEND_LEN	EQU 0x07DB	; 4 bytes
-BSS_PEND_OFF	EQU 0x07DF	; 4 bytes
-BSS_CLOSED	EQU 0x07E3	; 2 bytes
-BSS_LOST	EQU 0x07E5	; 2 bytes
-BSS_PEND_BUF	EQU 0x07E7	; 1072 bytes
-BSS_COLD_CTX	EQU 0x0C17	; 18 bytes
-DLL_BSS_SIZE EQU 0x0C29
+BSS_JOB	EQU 0x0068	; 27 bytes
+BSS_TCP	EQU 0x0083	; 76 bytes
+BSS_UDP	EQU 0x00CF	; 24 bytes
+BSS_OUR_IP	EQU 0x00E7	; 4 bytes
+BSS_OUR_MAC	EQU 0x00EB	; 6 bytes
+BSS_CANCELLED	EQU 0x00F1	; 1 bytes
+BSS_LASTERR_FROZEN	EQU 0x00F2	; 1 bytes
+BSS_LASTERR	EQU 0x00F3	; 64 bytes
+BSS_TX_BUF	EQU 0x0133	; 60 bytes
+BSS_RX_HDR	EQU 0x016F	; 4 bytes
+BSS_RX_BUF	EQU 0x0173	; 1514 bytes
+BSS_CH_TCP	EQU 0x075D	; 72 bytes
+BSS_CH_UDP	EQU 0x07A5	; 24 bytes
+BSS_PEND_LEN	EQU 0x07BD	; 4 bytes
+BSS_PEND_OFF	EQU 0x07C1	; 4 bytes
+BSS_CLOSED	EQU 0x07C5	; 2 bytes
+BSS_LOST	EQU 0x07C7	; 2 bytes
+BSS_PEND_BUF	EQU 0x07C9	; 1072 bytes
+DLL_BSS_SIZE EQU 0x0BF9
+	; The cold overlay derives RX_HDR/RX_BUF from TX_BUF and OUR_MAC from
+	; OUR_IP (src/include/coldctx.inc).
 	ASSERT BSS_TX_BUF + 60 == BSS_RX_HDR
 	ASSERT BSS_RX_HDR + 4 == BSS_RX_BUF
+	ASSERT BSS_OUR_IP + 4 == BSS_OUR_MAC
 	; PEND_CLEAR_A walks between these fields with fixed INC HL steps.
 	ASSERT BSS_PEND_OFF == BSS_PEND_LEN + 4
 	ASSERT BSS_LOST == BSS_CLOSED + 2
@@ -225,17 +224,20 @@ DLL_BSS
 LIBBSS_BASE		EQU DLL_BSS + BSS_LIB
 CMDL_BSS_BASE		EQU DLL_BSS + BSS_LIB	; unused: the USE_CMDL_PARSE
 						; slice is pure code, no BSS
-RESOLVE_BSS_BASE	EQU DLL_BSS + BSS_RESOLVE
+RESOLVE_BSS_BASE	EQU DLL_BSS + BSS_JOB	; unused: no resolve_lib/icmp_lib
 TCP_BSS_BASE		EQU DLL_BSS + BSS_TCP
 UDP_BSS_BASE		EQU DLL_BSS + BSS_UDP
-ICMP_BSS_BASE		EQU DLL_BSS + BSS_ICMP
+ICMP_BSS_BASE		EQU DLL_BSS + BSS_JOB
 
 	INCLUDE "memmap.inc"
 	; DNS query maximum: Ethernet/IP/UDP (42), DNS header (12), an
 	; encoded <=128-byte name (at most input+2), and QTYPE/QCLASS (4).
+	; It, the fixed 32-byte PING and the staged name all stay inside
+	; TX_BUF/RX_HDR and the head of RX_BUF.
 DLL_DNS_FRAME_MAX	EQU 42 + 12 + MAX_HOST_LEN + 2 + 4
 	ASSERT	DLL_DNS_FRAME_MAX <= 60 + 4 + 128
 	ASSERT 14 + 20 + 8 + 32 <= 60 + 4 + 128 ; PING builds before live RX
+	ASSERT	JB_SIZE == 27			; BSS_JOB below
 	; CH_TCP_CTX must hold SELECT_CHANNEL's full two-slice swap or the
 	; second SWAP_BYTES call overruns into CH_UDP_CTX -- which the same
 	; call is swapping too, so both get corrupted on every channel
@@ -417,17 +419,15 @@ F_NETINIT
 	; malformed, or the chip did not answer at the pinned slot/base --
 	; all three are fixed the same way (run IFUP/NETCFG once), so this
 	; maps to NERR_NONET rather than NERR_HW.
-	; RESOLVE/PING's bulk protocol logic lives in a WIN0 overlay (image
-	; budget -- see src/lib/win0cold.asm); best-effort, one-time.  Its
-	; own idempotency check makes a repeated NETINIT safe.  A failure
-	; here does not fail NETINIT: LISTEN and already-open channels
-	; keep working in full.  F_RESOLVE/F_PING gate on WIN0COLD.READY
-	; and report NERR_NOTSUP; CONNECT/UDPOPEN resolve their host
-	; argument (literal IPs included) through the same overlay, so
-	; they fail too -- with the resolver's normal NERR_CONNECT
-	; mapping, no dedicated gate (image budget).
+	; The resolver and PING live in a WIN0 overlay (image budget -- see
+	; src/lib/win0cold.asm); best-effort, one-time.  Its own idempotency
+	; check makes a repeated NETINIT safe.  A failure here does not fail
+	; NETINIT: LISTEN and already-open channels keep working in full.
+	; F_RESOLVE/F_PING gate on WIN0COLD.READY and report NERR_NOTSUP;
+	; CONNECT/UDPOPEN resolve their host argument (literal IPs included)
+	; through the same overlay, so they fail too -- WIN0COLD.RUN returns
+	; CF=1, which RUN_JOB reports as an ARP failure (NERR_CONNECT).
 	CALL	@WIN0COLD.INIT
-	CALL	NC,BUILD_COLD_CTX
 	LD	A,1				; default slot ISA1, as the apps do
 	LD	(@ISA.ISA_SLOT),A
 	CALL	@RTL.INIT_BASE
@@ -507,11 +507,11 @@ F_CONNECT
 	LD	A,(ARG_CH)
 	CALL	PEND_CLEAR_A
 	; Fill the tcp_lib session tuple.
-	LD	HL,TARGET_IP
+	LD	HL,JOB_IP
 	LD	DE,TCP_REMOTE_IP
 	LD	BC,4
 	LDIR
-	LD	HL,TARGET_MAC
+	LD	HL,JOB_MAC
 	LD	DE,TCP_REMOTE_MAC
 	LD	BC,6
 	LDIR
@@ -536,9 +536,10 @@ F_CONNECT
 
 ; ------------------------------------------------------
 ; Function 6 - SEND.
-; TCP payloads are chunked at the MSS; the ABI hides that exactly
-; as UNETESP hides its 2048-byte CIPSEND cap.  A UDP channel sends
-; one datagram per call.
+; A TCP call hands the whole buffer to TCP.SEND, which segments it at
+; the peer's MSS and keeps several segments in flight; the ABI hides
+; that exactly as UNETESP hides its 2048-byte CIPSEND cap.  A UDP
+; channel sends one datagram per call.
 ;   Out: DE = bytes actually sent, valid on the error paths too.
 ; ------------------------------------------------------
 F_SEND
@@ -581,21 +582,13 @@ F_SEND
 	SBC	HL,DE
 	JP	NZ,RET_STATE
 	; Valid resume: the buffer already passed CHECK_BUF_RANGE on the
-	; original call.  Restore the chunk loop's working state and
-	; re-enter the SAME outstanding segment's ACK wait directly.
-	LD	HL,(APEND_DONE)
-	LD	(SEND_DONE),HL
-	LD	HL,(APEND_CHUNK)
-	LD	(CHUNK_LEN),HL
+	; original call.  TCP.SEND_RESUME re-enters the step that suspended.
 	LD	A,0xFF
 	LD	(APEND_CH),A		; consumed; a fresh AGAIN re-arms it
 	CALL	@ISA.ISA_OPEN
 	LD	HL,(ARG_DE)
-	LD	DE,(SEND_DONE)
-	ADD	HL,DE
-	LD	BC,(CHUNK_LEN)
+	LD	BC,(ARG_IX)
 	CALL	@TCP.SEND_RESUME
-	JR	C,.fail
 	JR	.after_send
 .fresh_send
 	LD	A,(TCP_ABORTED)
@@ -605,45 +598,20 @@ F_SEND
 	LD	BC,(ARG_IX)
 	CALL	CHECK_BUF_RANGE
 	JP	C,RET_PARAM
-	LD	HL,0
-	LD	(SEND_DONE),HL
-	CALL	@TCP.SEND.SLICE	; one budget for the complete public call
-	CALL	@ISA.ISA_OPEN
-.chunk
+	LD	DE,0
 	LD	HL,(ARG_IX)
-	LD	DE,(SEND_DONE)
-	OR	A
-	SBC	HL,DE				; HL = remaining
 	LD	A,H
 	OR	L
-	JR	Z,.done
-	LD	DE,TCP_MSS
-	OR	A
-	SBC	HL,DE				; CF=1 when remaining < MSS
-	JR	C,.small
-	LD	BC,TCP_MSS
-	JR	.have
-.small
-	ADD	HL,DE				; restore remaining
-	LD	B,H
-	LD	C,L
-.have
-	LD	(CHUNK_LEN),BC
+	JP	Z,RET_OK			; nothing to send
+	CALL	@TCP.SEND.SLICE	; one budget for the complete public call
+	CALL	@ISA.ISA_OPEN
 	LD	HL,(ARG_DE)
-	LD	DE,(SEND_DONE)
-	ADD	HL,DE
-	LD	BC,(CHUNK_LEN)
+	LD	BC,(ARG_IX)
 	CALL	@TCP.SEND
-	JR	C,.fail
 .after_send
-	LD	HL,(SEND_DONE)
-	LD	BC,(CHUNK_LEN)
-	ADD	HL,BC
-	LD	(SEND_DONE),HL
-	JR	.chunk
-.done
+	JR	C,.fail
 	CALL	@ISA.ISA_CLOSE
-	LD	DE,(SEND_DONE)
+	LD	DE,(ARG_IX)
 	JP	RET_OK
 .fail
 	LD	A,(TCP_LAST_FAIL)
@@ -668,8 +636,7 @@ F_SEND
 .suspend
 	; Independent work quantum exhausted; the overall
 	; SEND_ATTEMPTS budget is not exhausted.  Not an error: close the
-	; window WITHOUT a diagnostic capture (CAPTURE_DIAG would smash
-	; the DIAG_TX overlay of SEND_DONE) and park the resume-contract
+	; window WITHOUT a diagnostic capture and park the resume-contract
 	; state for F_SEND's resume branch above.
 	CALL	@ISA.ISA_CLOSE
 	LD	A,(ARG_CH)
@@ -678,10 +645,6 @@ F_SEND
 	LD	(APEND_BUF),HL
 	LD	HL,(ARG_IX)
 	LD	(APEND_LEN),HL
-	LD	HL,(SEND_DONE)
-	LD	(APEND_DONE),HL
-	LD	HL,(CHUNK_LEN)
-	LD	(APEND_CHUNK),HL
 	CALL	SEND_PROGRESS
 	LD	A,NERR_AGAIN
 	JP	RET_A
@@ -715,12 +678,9 @@ SEND_CLOSED
 	LD	A,NERR_CLOSED
 	JP	RET_A
 
-; Confirmed progress includes a partial ACK within the current MSS chunk.
-; The subtraction is modulo 65536: each outstanding segment is <= 536 bytes.
+; DE = acknowledged bytes of the call, partial segments included.
 SEND_PROGRESS
 	CALL	@TCP.SEND.PROGRESS
-	LD	DE,(SEND_DONE)
-	ADD	HL,DE
 	EX	DE,HL
 	RET
 
@@ -831,11 +791,21 @@ RECV_IMPL
 	; FLUSH_RECV_ACK closes the preceding call's transient caller-buffer
 	; window.  Publish this call's newly available capacity before waiting,
 	; otherwise a window-aware peer remains throttled to the durable 536-byte
-	; pending queue for the lifetime of the connection.
+	; pending queue for the lifetime of the connection.  Only when it is
+	; wider than what the peer last heard: after an idle call the same ACK
+	; again would be a pure duplicate, which BSD stacks answer with a
+	; retransmission.
+	CALL	RX_WINDOW
+	LD	DE,(TCP_ADV_LAST)
+	OR	A
+	SBC	HL,DE
+	JR	C,.window_known
+	JR	Z,.window_known
 	CALL	@ISA.ISA_OPEN
 	CALL	@TCP.SEND_DUP_ACK
 	JP	C,.open_window_fail
 	CALL	@ISA.ISA_CLOSE
+.window_known
 	LD	A,0xFF
 	LD	(FOREIGN_HINT),A
 	XOR	A
@@ -1400,8 +1370,8 @@ F_UDPOPEN
 	CALL	SELECT_CHANNEL
 	LD	A,(ARG_CH)
 	CALL	PEND_CLEAR_A
-	LD	HL,TARGET_IP
-	LD	DE,TARGET_MAC
+	LD	HL,JOB_IP
+	LD	DE,JOB_MAC
 	LD	BC,(ARG_PORT)
 	LD	IY,(ARG_LPORT)
 	CALL	@UDP.OPEN
@@ -1411,48 +1381,27 @@ F_UDPOPEN
 
 ; ------------------------------------------------------
 ; Function 11 - RESOLVE.
-; CAP_RESOLVE is set AND works on this backend: software DNS via
-; dns_lib (in the WIN0 cold overlay) / resolve_lib.  NERR_NOTSUP
-; happens only when NETINIT could not load the overlay from the
-; DLL's own file (see F_NETINIT's WIN0COLD.INIT call) -- the honest
-; report for a resolver whose code is not in memory.
+; CAP_RESOLVE is set AND works on this backend: software DNS in the
+; WIN0 cold overlay, driven by RUN_JOB.  NERR_NOTSUP happens only when
+; NETINIT could not load the overlay from the DLL's own file (see
+; F_NETINIT's WIN0COLD.INIT call) -- the honest report for a resolver
+; whose code is not in memory.
 ; ------------------------------------------------------
 F_RESOLVE
-	CALL	CHECK_ASYNC_PEND
-	JP	C,RET_BUSY
-	LD	A,(@WIN0COLD.READY)
-	OR	A
-	JP	Z,RET_NOTSUP
-	LD	(ARG_DE),DE
 	LD	(ARG_IX),IX
 	LD	A,ST_RESOLVE
-	LD	(STAGE),A
-	LD	A,(INITED)
-	AND	A
-	JP	Z,RET_STATE			; the resolver needs the NIC
-	LD	HL,(ARG_DE)
-	LD	DE,MAX_HOST_LEN
-	CALL	CHECK_STRARG
-	JP	C,RET_PARAM
+	CALL	JOB_ENTRY
 	LD	HL,(ARG_IX)
 	LD	BC,16
 	CALL	CHECK_BUF_RANGE
 	JP	C,RET_PARAM
-	XOR	A
-	LD	(@MAIN.CANCELLED),A
-	CALL	@ISA.ISA_OPEN
-	LD	HL,(ARG_DE)
-	LD	DE,TARGET_IP
-	CALL	@RESOLVE.HOST
-	JR	C,.fail
-	CALL	@ISA.ISA_CLOSE
-	LD	HL,TARGET_IP
+	LD	A,JOB_RESOLVE
+	CALL	RUN_JOB_CLOSE
+	JP	C,MAP_RESOLVE_FAIL
+	LD	HL,JOB_IP
 	LD	DE,(ARG_IX)
 	CALL	@UTIL.FORMAT_IPV4
 	JP	RET_OK
-.fail
-	CALL	CAPTURE_AND_CLOSE
-	JP	MAP_RESOLVE_FAIL
 
 ; ------------------------------------------------------
 ; Function 12 - PING.
@@ -1461,61 +1410,54 @@ F_RESOLVE
 ; A reply on the first drain pass reports 0.
 ; ------------------------------------------------------
 F_PING
-	CALL	CHECK_ASYNC_PEND
+	LD	(JOB_BLOCK + JB_PING),IY
+	LD	A,ST_PING
+	CALL	JOB_ENTRY
+	LD	HL,(JOB_BLOCK + JB_PING)
+	LD	A,H
+	OR	L
+	JR	NZ,.have_to
+	LD	HL,1000				; sane default if the caller passed 0
+	LD	(JOB_BLOCK + JB_PING),HL
+.have_to
+	LD	A,JOB_PING
+	CALL	RUN_JOB
+	CALL	CAPTURE_AND_CLOSE		; preserves AF
+	LD	DE,(JOB_BLOCK + JB_PING)	; RTT
+	JP	NC,RET_OK
+	LD	DE,0
+	JP	MAP_RESOLVE_FAIL
+
+; ------------------------------------------------------
+; JOB_ENTRY: the common prologue of RESOLVE and PING.
+;   In:  A = ST_*, DE = host string.
+;   Returns to its caller only when the call may proceed; otherwise it
+;   drops that return address and ends the public call itself.
+; ------------------------------------------------------
+JOB_ENTRY
+	LD	(ARG_DE),DE
+	LD	E,A
+	POP	BC				; return address into F_RESOLVE / F_PING
+	CALL	CHECK_ASYNC_PEND		; preserves A, DE
 	JP	C,RET_BUSY
-	; Like F_RESOLVE: the echo builder and reply matcher live in the
-	; WIN0 cold overlay; without it, honestly report NOTSUP.
+	; The resolver and the echo live in the WIN0 cold overlay; without
+	; it, honestly report NOTSUP.
 	LD	A,(@WIN0COLD.READY)
 	OR	A
 	JP	Z,RET_NOTSUP
-	LD	(ARG_DE),DE
-	LD	(ARG_IY),IY
-	LD	A,ST_PING
+	LD	A,E
 	LD	(STAGE),A
 	LD	A,(INITED)
 	AND	A
-	JP	Z,RET_STATE
+	JP	Z,RET_STATE			; the resolver needs the NIC
 	LD	HL,(ARG_DE)
 	LD	DE,MAX_HOST_LEN
 	CALL	CHECK_STRARG
 	JP	C,RET_PARAM
 	XOR	A
 	LD	(@MAIN.CANCELLED),A
-	CALL	RESOLVE_AND_ARP
-	JP	C,MAP_RESOLVE_FAIL
-	LD	HL,(ARG_IY)
-	LD	A,H
-	OR	L
-	JR	NZ,.have_to
-	LD	HL,1000				; sane default if the caller passed 0
-.have_to
-	PUSH	HL
-	CALL	@ISA.ISA_OPEN
-	POP	BC				; timeout ms
-	LD	HL,TARGET_IP
-	LD	DE,TARGET_MAC
-	LD	A,32				; payload bytes
-	CALL	@ICMP.ECHO			; -> DE = tick-count RTT
-	JR	C,.fail
-	PUSH	DE
-	CALL	CAPTURE_AND_CLOSE
-	POP	DE
-	JP	RET_OK
-.fail
-	CALL	CAPTURE_AND_CLOSE
-	LD	DE,0
-	LD	A,(ICMPLIB_LAST_FAIL)
-	CP	@ICMP.F_CANCEL
-	JR	Z,.cancel
-	CP	@ICMP.F_SEND
-	JR	Z,.hw
-	LD	A,NERR_TIMEOUT
-	JP	RET_A
-.hw
-	LD	A,NERR_HW
-	JP	RET_A
-.cancel
-	JP	RET_CANCEL
+	PUSH	BC
+	RET
 
 ; ------------------------------------------------------
 ; Functions 13 / 14 - RXPAUSE / RXRESUME.
@@ -2096,6 +2038,17 @@ RX_WINDOW
 	RET
 
 STORE_TCP_PAYLOAD
+	; RX_SPLIT_DEST already read this payload into the caller's buffer.
+	LD	A,(RX_DIRECT_HIT)
+	OR	A
+	JR	Z,.copy
+	XOR	A
+	LD	(RX_DIRECT_HIT),A
+	LD	BC,(TCP_RX_DATA_LEN)
+	CALL	ADVANCE_COPY_BC
+	OR	A
+	RET
+.copy
 	CALL	RX_CAPACITY
 	LD	DE,(TCP_RX_DATA_LEN)
 	OR	A
@@ -2171,6 +2124,77 @@ STORE_TCP_PAYLOAD
 .done
 	CALL	@ISA.ISA_OPEN
 	OR	A
+	RET
+
+; RX_SPLIT_DEST: RTL.READ_PACKET has read a frame's first 54 bytes into
+; RX_BUF and asks where the rest goes.
+;   In:  BC = bytes after the 54.   Out: HL = destination, BC = count.
+; The payload of an in-order, option-free segment of the channel this
+; public RECV serves goes straight to the caller's buffer when it fits
+; the room left there: STORE_TCP_PAYLOAD then only accounts for it.
+; Everything else -- another channel, options, SYN/RST, out-of-order or
+; retransmitted data, UDP, ARP -- is read whole into RX_BUF as before.
+; The caller's bytes past the returned count carry no promise, so a
+; frame TCP later refuses may leave its payload there harmlessly.
+; Trashes A, DE.
+RX_SPLIT_DEST
+	XOR	A
+	LD	(RX_DIRECT_HIT),A
+	LD	HL,@MAIN.RX_BUF + 54
+	PUSH	HL
+	PUSH	BC
+	LD	A,(RX_DIRECT_CH)
+	LD	HL,ACTIVE_CH
+	CP	(HL)
+	JR	NZ,.whole
+	CALL	@TCP.IS_TCP_FROM_PEER	; CF=1: this channel's peer
+	JR	NC,.whole
+	LD	A,(@MAIN.RX_BUF + 14 + 20 + 12)
+	CP	0x50			; data offset 5: no options
+	JR	NZ,.whole
+	LD	A,(@MAIN.RX_BUF + 14 + 20 + 13)
+	AND	@TCP.TF_SYN | @TCP.TF_RST
+	JR	NZ,.whole
+	LD	HL,@MAIN.RX_BUF + 14 + 20 + 4
+	LD	DE,TCP_RCV_NXT
+	LD	B,4
+.seq
+	LD	A,(DE)
+	CP	(HL)
+	JR	NZ,.whole
+	INC	HL
+	INC	DE
+	DJNZ	.seq
+	LD	A,(@MAIN.RX_BUF + 14 + 2)
+	LD	H,A
+	LD	A,(@MAIN.RX_BUF + 14 + 3)
+	LD	L,A
+	LD	DE,40
+	OR	A
+	SBC	HL,DE			; HL = payload length by the IP header
+	JR	C,.whole
+	JR	Z,.whole
+	EX	DE,HL
+	POP	HL
+	PUSH	HL
+	OR	A
+	SBC	HL,DE
+	JR	C,.whole		; the frame does not hold it
+	LD	HL,(ARG_IX)
+	OR	A
+	SBC	HL,DE
+	JR	C,.whole		; more than the caller has room for
+	POP	HL
+	POP	HL
+	LD	B,D
+	LD	C,E
+	LD	HL,(ARG_DE)
+	LD	A,1
+	LD	(RX_DIRECT_HIT),A
+	RET
+.whole
+	POP	BC
+	POP	HL
 	RET
 
 ; Called by tcp_lib/udp_lib after a peeked frame did not match the selected
@@ -2279,14 +2303,14 @@ RESET_CHANNEL_STATE
 	; = DLL_BSS_SIZE - BSS_TCP - 1.  Literal, NOT a computed
 	; difference (relocation rule); recompute by hand and update
 	; this comment's numbers whenever DLL_BSS_SIZE or BSS_TCP moves.
-	; 0x0C29 - 0x0091 - 1 = 0x0B97.
-	LD	BC,0x0B97		; TCP BSS .. end of DLL BSS, minus first byte
+	; 0x0BF9 - 0x0083 - 1 = 0x0B75.
+	LD	BC,0x0B75		; TCP BSS .. end of DLL BSS, minus first byte
 	LDIR
 	LD	A,0xFF			; 0xFF = no live context selected
 	LD	(ACTIVE_CH),A
 	LD	(FOREIGN_HINT),A
 	RET
-	ASSERT BSS_TCP + 1 + 0x0B97 == DLL_BSS_SIZE
+	ASSERT BSS_TCP + 1 + 0x0B75 == DLL_BSS_SIZE
 
 ; ------------------------------------------------------
 ; RELEASE_OR_REARM: close ARG_CH's channel slot, or -- if it is the
@@ -2407,33 +2431,6 @@ CLOSE_LINK
 	RET
 
 ; ------------------------------------------------------
-; BUILD_COLD_CTX: fill COLD_CTX (src/include/coldctx.inc) once, right
-; after WIN0COLD.INIT succeeds.  Every field is a pointer into this
-; DLL instance's own (already-relocated) hot data, valid for the
-; DLL's whole lifetime.
-; ------------------------------------------------------
-BUILD_COLD_CTX
-	LD	HL,@MAIN.TX_BUF
-	LD	(COLD_CTX+CCTX_TX_BUF),HL
-	LD	HL,@MAIN.OUR_MAC
-	LD	(COLD_CTX+CCTX_OUR_MAC),HL
-	LD	HL,@MAIN.OUR_IP
-	LD	(COLD_CTX+CCTX_OUR_IP),HL
-	LD	HL,@UTIL.CHECKSUM
-	LD	(COLD_CTX+CCTX_CHECKSUM),HL
-	LD	HL,@MAIN.RX_HDR
-	LD	(COLD_CTX+CCTX_RX_HDR),HL
-	LD	HL,@MAIN.RX_BUF
-	LD	(COLD_CTX+CCTX_RX_BUF),HL
-	LD	HL,@RTL.READ_PACKET
-	LD	(COLD_CTX+CCTX_READ_PACKET),HL
-	LD	HL,@ARP.ANSWER_REQUEST
-	LD	(COLD_CTX+CCTX_ANSWER_REQUEST),HL
-	LD	HL,@UTIL.PARSE_DEC_BYTE
-	LD	(COLD_CTX+CCTX_PARSE_DEC_BYTE),HL
-	RET
-
-; ------------------------------------------------------
 ; ENV_IS_UP: is the network configured?
 ; Accepts both the recommended marker (NET=RTL, published by
 ; NETCFG -i / IFUP) and the legacy state (no NET at all, but
@@ -2487,59 +2484,133 @@ CHECK_HOST_PORT
 	JP	CHECK_STRARG
 
 ; ------------------------------------------------------
-; RESOLVE_AND_ARP: host string in ARG_DE -> TARGET_IP, then find
-; the next hop -> TARGET_MAC.  Opens and closes the ISA window.
-;   Out: CF=0 ok; CF=1 with RESOLVE.LAST_FAIL set.
+; RESOLVE_AND_ARP: host string in ARG_DE -> JOB_IP, then the next hop
+; -> JOB_MAC.  Opens and closes the ISA window.
+;   Out: CF=0 ok; CF=1 with JOB_FAIL set and the diagnostic captured.
+; RUN_JOB_CLOSE: the same for any job kind in A.
 ; ------------------------------------------------------
 RESOLVE_AND_ARP
-	CALL	@ISA.ISA_OPEN
+	LD	A,JOB_ROUTE
+RUN_JOB_CLOSE
+	CALL	RUN_JOB
+	JP	NC,@ISA.ISA_CLOSE		; preserves AF
+	JP	CAPTURE_AND_CLOSE		; preserves AF: CF=1
+
+; ------------------------------------------------------
+; RUN_JOB: one resolver/PING job in the WIN0 cold overlay.  The cold
+; step (unetrtl_cold.asm JOB_STEP) decides; this loop sends the frames
+; it builds and waits for replies, with the window CLOSED for the
+; environment reads and the 1 ms ticks, as everywhere else.
+;   In:  A = JOB_RESOLVE / JOB_ROUTE / JOB_PING; (ARG_DE) = host,
+;        already validated by CHECK_STRARG; for PING, JB_PING = timeout.
+;        ISA window closed.
+;   Out: ISA window OPEN.  CF=0 ok: JOB_IP, and JOB_MAC (ROUTE, PING),
+;        JB_PING = RTT (PING).  CF=1: JOB_FAIL = FAIL_* (coldctx.inc).
+; ------------------------------------------------------
+RUN_JOB
+	PUSH	AF				; job kind = the start event
+	; Stage the name where the cold page can read it: a caller string in
+	; WIN0 is hidden while that page is mapped.  CHECK_STRARG bounded it;
+	; bytes copied past its NUL are don't-care.
 	LD	HL,(ARG_DE)
-	LD	DE,TARGET_IP
-	CALL	@RESOLVE.HOST
-	JR	C,.fail
-	LD	HL,TARGET_IP
-	CALL	@RESOLVE.NEXT_HOP_FOR
-	JR	C,.fail
-	LD	HL,RESOLVE_NEXT_HOP_MAC
-	LD	DE,TARGET_MAC
-	LD	BC,6
+	LD	DE,@MAIN.TX_BUF
+	LD	BC,MAX_HOST_LEN + 1
 	LDIR
-	CALL	@ISA.ISA_CLOSE
-	OR	A				; CF=0
-	RET
+	; NET_DNS1 / NET_MASK / NET_GW, read on every job like the EXE
+	; resolver does, into the job block; JB_FLAGS bit 2/1/0 = present.
+	LD	HL,ENVN_DNS1
+	LD	DE,JOB_BLOCK + JB_DNS
+	CALL	.env
+	LD	HL,ENVN_MASK
+	LD	DE,JOB_BLOCK + JB_MASK
+	CALL	.env
+	LD	HL,ENVN_GW
+	LD	DE,JOB_BLOCK + JB_GW
+	CALL	.env
+	CALL	@ISA.ISA_OPEN
+	POP	BC				; B = start event
+.step
+	LD	IX,COLD_CTX
+	XOR	A
+	CALL	@WIN0COLD.RUN
+	JR	C,.fail				; A = FAIL_* (no overlay: CF=1, A=0)
+	OR	A
+	RET	Z				; done, CF=0
+	LD	A,B
+	OR	C
+	JR	Z,.next_frame
+	LD	HL,@MAIN.TX_BUF
+	CALL	@RTL.SEND_FRAME
+	LD	B,EV_SENDFAIL
+	JR	C,.step
+.wait
+	; Drain the ring back-to-back and tick only when it is empty or the
+	; budget is spent (see icmp_lib.asm WAIT_REPLY): a broadcast burst
+	; must not bury the reply.
+	LD	A,RX_DRAIN_BUDGET
+	LD	(RX_DRAIN_LEFT),A
+.drain
+	CALL	@RTL.RING_HAS_PACKET
+	LD	B,EV_FRAME
+	JR	NZ,.step
+.tick
+	CALL	@MAIN.TICK_AND_CHECK_KEY
+	LD	A,FAIL_CANCEL
+	JR	C,.fail
+	LD	HL,(JOB_BLOCK + JB_TIMEOUT)
+	DEC	HL
+	LD	(JOB_BLOCK + JB_TIMEOUT),HL
+	LD	A,H
+	OR	L
+	JR	NZ,.wait
+	LD	B,EV_TIMEOUT
+	JR	.step
+.next_frame
+	LD	HL,RX_DRAIN_LEFT
+	DEC	(HL)
+	JR	NZ,.drain
+	JR	.tick
 .fail
-	CALL	CAPTURE_AND_CLOSE
+	OR	A
+	JR	NZ,.code
+	LD	A,FAIL_ARP			; the overlay is not loaded
+.code
+	LD	(JOB_FAIL),A
 	SCF
+	RET
+.env
+	CALL	@NETENV.GET_IP			; CF=1 unset or malformed
+	LD	HL,JOB_BLOCK + JB_FLAGS
+	CCF
+	RL	(HL)
 	RET
 
 ; ------------------------------------------------------
-; MAP_RESOLVE_FAIL: RESOLVE.LAST_FAIL -> NERR_*.
+; MAP_RESOLVE_FAIL: JOB_FAIL -> NERR_*.
 ;   1 usage, 2 no NET_DNS1, 6 DNS parse/RCODE -> NERR_DNS
 ;   3 off-subnet with no gateway, 4 ARP timeout -> NERR_CONNECT
 ;     (the name may be fine; we cannot reach the next hop)
-;   5 DNS timeout -> NERR_TIMEOUT
-;   7 cancelled  -> NERR_CANCEL
+;   5 DNS timeout, 8 PING timeout -> NERR_TIMEOUT
+;   7 cancelled -> NERR_CANCEL
+;   9 PING echo not transmitted -> NERR_HW
 ; ------------------------------------------------------
 MAP_RESOLVE_FAIL
-	LD	A,(@RESOLVE.LAST_FAIL)
-	CP	7
-	JR	Z,.cancel
-	CP	5
-	JR	Z,.timeout
-	CP	3
-	JR	Z,.connect
-	CP	4
-	JR	Z,.connect
-	LD	A,NERR_DNS
+	LD	A,(JOB_FAIL)
+	CP	FAIL_CANCEL
+	JP	Z,RET_CANCEL
+	LD	HL,FAIL_NERR - 1
+	ADD	A,L
+	LD	L,A
+	JR	NC,.nc
+	INC	H
+.nc
+	LD	A,(HL)
 	JP	RET_A
-.connect
-	LD	A,NERR_CONNECT
-	JP	RET_A
-.timeout
-	LD	A,NERR_TIMEOUT
-	JP	RET_A
-.cancel
-	JP	RET_CANCEL
+FAIL_NERR	DB NERR_DNS, NERR_DNS, NERR_CONNECT, NERR_CONNECT, NERR_TIMEOUT
+		DB NERR_DNS, NERR_CANCEL, NERR_TIMEOUT, NERR_HW
+	ASSERT	FAIL_USAGE == 1 && FAIL_NO_DNS == 2 && FAIL_NO_GW == 3
+	ASSERT	FAIL_ARP == 4 && FAIL_DNS_TIMEOUT == 5 && FAIL_DNS_REPLY == 6
+	ASSERT	FAIL_CANCEL == 7 && FAIL_PING_TIMEOUT == 8 && FAIL_PING_SEND == 9
 
 ; ------------------------------------------------------
 ; MAP_TCP_FAIL: TCP.LAST_FAIL -> NERR_*.
@@ -2671,7 +2742,7 @@ BUILD_LASTERR
 	CALL	@UTIL.FORMAT_HEX_A
 	LD	HL,S_RES
 	CALL	APPEND
-	LD	A,(@RESOLVE.LAST_FAIL)
+	LD	A,(JOB_FAIL)
 	CALL	@UTIL.FORMAT_HEX_A
 	LD	HL,S_TX
 	CALL	APPEND
@@ -2957,40 +3028,29 @@ ARG_IX		DW 0
 ARG_IY		DW 0
 ARG_PORT	DW 0
 ARG_LPORT	DW 0
-SEND_DONE	DW 0
-CHUNK_LEN	DW 0
 COPY_LEN	DW 0
-	; TARGET_MAC (= SEND_DONE + 4) is a 6-byte overlay spanning COPY_LEN
-	; plus the four bytes below.  FOREIGN_ORIG/OWNER/PROTO are set fresh
-	; at the top of every HANDLE_FOREIGN_FRAME call, so a RESOLVE_AND_ARP
-	; that writes TARGET_MAC in between may safely clobber them.
-	; FOREIGN_BUSY is the ONE dispatcher byte that must persist between
-	; calls (the foreign-frame reentrancy guard); it therefore lives AFTER
-	; the overlay (see below), never aliased -- do not move it back here.
-	; FOREIGN_MACPAD keeps TARGET_MAC six bytes wide with a don't-care.
-FOREIGN_MACPAD	DB 0
+DIAG_TX		DW 0,0			; RTL_TX_LAST_STAGE.. snapshot (CAPTURE_DIAG)
+	; FOREIGN_ORIG/OWNER/PROTO are set fresh at the top of every
+	; HANDLE_FOREIGN_FRAME call.  FOREIGN_BUSY is the one dispatcher byte
+	; that must persist between calls (the foreign-frame reentrancy
+	; guard); never alias it with call scratch.
 FOREIGN_ORIG	DB 0
 FOREIGN_OWNER	DB 0
 FOREIGN_PROTO	DB 0
 FOREIGN_HINT	DB 0xFF			; channel owning the current NIC ring head
-FOREIGN_BUSY	DB 0			; reentrancy guard; OUTSIDE the TARGET_MAC
-					; overlay so ping/connect/udpopen never leave
-					; it "busy" and stall the foreign dispatcher
+FOREIGN_BUSY	DB 0			; reentrancy guard
 	; UNET_CAP_ASYNCSEND: OPT_SLICE is the SETOPT SENDSLICE value (0 =
 	; blocking, the default).  APEND_CH is 0xFF when no SEND is
 	; suspended, else the channel a resume must match; APEND_BUF/LEN
-	; are the resume-contract reference (the caller's original DE/IX);
-	; APEND_DONE/CHUNK are SEND_DONE/CHUNK_LEN snapshots so the resumed
-	; chunk loop does not depend on the TARGET_IP/MAC/DIAG_TX overlay
-	; of that same memory surviving untouched across other calls.
+	; are the resume-contract reference (the caller's original DE/IX).
+	; Everything else the resumed SEND needs is TCP state.
 RX_DIRECT_CH	DB 0xFF
+RX_DIRECT_HIT	DB 0			; RX_SPLIT_DEST -> STORE_TCP_PAYLOAD
 WINDOW_DIRTY	DB 0,0
 OPT_SLICE	DW 0
 APEND_CH	DB 0xFF
 APEND_BUF	DW 0
 APEND_LEN	DW 0
-APEND_DONE	DW 0
-APEND_CHUNK	DW 0
 	; UNET_CAP_LISTEN: LISTEN_CH is 0xFF when no channel is listening,
 	; else the channel armed by F_LISTEN (CH_STATE 3).  LISTEN_PORT is
 	; that channel's port, kept so CLOSE can re-arm the same TCB after
@@ -3001,32 +3061,27 @@ APEND_CHUNK	DW 0
 LISTEN_CH	DB 0xFF
 LISTEN_PORT	DW 0
 LISTEN_ACCEPTED	DB 0
-	; TARGET_IP/MAC are setup scratch: by the time an operation can
-	; capture diagnostics, the tuple has already been copied into the
-	; protocol context.  Overlay them on the existing call scratch.
-TARGET_IP	EQU SEND_DONE
-TARGET_MAC	EQU SEND_DONE + 4
+JOB_FAIL	DB 0			; FAIL_* of the last resolver/PING job
 QUEUE_CH	EQU ARG_A
-	; Queueing can run inside F_SEND while SEND_DONE/CHUNK_LEN are live.
+	; Queueing can run inside F_SEND.
 	; ARG_IY/ARG_PORT are unused by SEND and are no longer needed by RECV
 	; once a fresh segment is being queued, so they are safe shared scratch.
 QUEUE_SRC	EQU ARG_IY
 QUEUE_LEN	EQU ARG_PORT
-	; Diagnostic storage must never overlap persistent dispatcher state.
-	; FIN bypasses capture until its data has been copied, while F_SEND
-	; protects SEND_DONE on the stack around its failure snapshot.
-DIAG_TX		EQU SEND_DONE
 
 LASTERR_BUF	EQU DLL_BSS + BSS_LASTERR
 LASTERR_FROZEN	EQU DLL_BSS + BSS_LASTERR_FROZEN	; 0 until the first failed call
-	; Parameter block for WIN0COLD.RUN (src/include/coldctx.inc): the
-	; four hot pointers every cold RESOLVE/DNS/ARP/ICMP function reuses
-	; (TX_BUF/OUR_MAC/OUR_IP/CHECKSUM).  Fixed for the DLL instance's
-	; whole lifetime; BUILD_COLD_CTX fills them all once, right after
-	; WIN0COLD.INIT succeeds.  Anything specific to one cold call (a
-	; hostname pointer, resolve_lib's/icmp_lib's own BSS base) rides in
-	; registers at the call site instead -- see coldctx.inc's header.
-COLD_CTX	EQU DLL_BSS + BSS_COLD_CTX
+	; Parameter block for WIN0COLD.RUN (src/include/coldctx.inc).  A
+	; static table: libman relocates these words with the rest of the
+	; image, so it is valid from l_load on with no code to fill it.
+COLD_CTX	DW @MAIN.TX_BUF, @MAIN.OUR_IP, @RTL.READ_PACKET
+		DW @ARP.ANSWER_REQUEST, JOB_BLOCK
+	ASSERT	CCTX_SIZE == 10
+	; Resolver/PING job block (coldctx.inc JB_*), read and written by the
+	; cold step through COLD_CTX.
+JOB_BLOCK	EQU DLL_BSS + BSS_JOB
+JOB_IP		EQU JOB_BLOCK + JB_IP
+JOB_MAC		EQU JOB_BLOCK + JB_MAC
 
 	ENDMODULE
 
@@ -3036,19 +3091,14 @@ COLD_CTX	EQU DLL_BSS + BSS_COLD_CTX
 ; util.asm, or the helpers they need are gated out.
 ; ======================================================
 	INCLUDE "netenv_lib.asm"
-	INCLUDE "cmdline_lib.asm"
 	INCLUDE "isa.asm"
 	INCLUDE "util.asm"
 	INCLUDE "rtl8019.asm"
 	INCLUDE "arp_lib.asm"
-	INCLUDE "resolve_lib.asm"
-	; dns_lib.asm is NOT included here: BUILD_FRAME's DLL-mode caller
-	; (resolve_lib.HOST) redirects to the WIN0 cold blob, whose OWN
-	; assembly (unetrtl_cold.asm) includes dns_lib.asm directly -- see
-	; that file's header.
+	; resolve_lib, dns_lib and icmp_lib are NOT included: RUN_JOB drives
+	; their DLL counterpart in the WIN0 cold blob (unetrtl_cold.asm).
 	INCLUDE "tcp_lib.asm"
 	INCLUDE "udp_lib.asm"
-	INCLUDE "icmp_lib.asm"
 	INCLUDE "win0cold.asm"
 
 ; The whole L1 image is a 32-byte header, this code image, and one

@@ -8,6 +8,7 @@ const { execFileSync } = require('child_process');
 const { runExe } = require('./harness');
 const root = path.resolve(__dirname, '../..');
 const BIGPAY_LEN = 1200;                       // > MSS: forces 536/536/128 chunking
+const WIDEPAY_LEN = 4096;                      // several full segments at MSS 1460
 function symbols(file) {
   return Object.fromEntries(fs.readFileSync(file, 'utf8').trim().split('\n').flatMap(line => {
     const m = line.match(/^(\S+): EQU 0x([0-9A-F]+)/i);
@@ -61,7 +62,13 @@ BIGPAY
  DUP ${BIGPAY_LEN}
  DB $ & 255
  EDUP
- INCLUDE "libman13.asm"
+${commands.some(c => c.de === 'WIDEPAY') ? `; Windowed-SEND source (0.4.9): byte at address a is (a + (a >> 8)) & 255,
+; so a stream shifted by any multiple of 256 bytes still mismatches.
+WIDEPAY
+ DUP ${WIDEPAY_LEN}
+ DB ($ + ($ >> 8)) & 255
+ EDUP
+` : ''} INCLUDE "libman13.asm"
  ASSERT $ < 0xA000
 HANDLE EQU 0xA000
 BUFFER EQU 0xA100
@@ -94,6 +101,13 @@ BUFFER EQU 0xA100
         cpuProbes[ret] = c => { cpuProbes[ret] = old; snapshot(c, `${name}:return`); old?.(c); };
       };
     }
+    // countLabels: DLL labels whose entries are counted into r.labelCounts.
+    const labelCounts = {};
+    for (const name of scenario.countLabels || []) {
+      labelCounts[name] = 0;
+      const old = cpuProbes[dll[name] + dllBase];
+      cpuProbes[dll[name] + dllBase] = ctx => { labelCounts[name]++; old?.(ctx); };
+    }
     cpuProbes[syms.START] = ({ card }) => setupPeer?.(card);
     if (scenario.traceDllDelays) {
       cpuProbes[dll['UTIL.DELAY_1MS'] + dllBase] = ctx => events.push({
@@ -104,7 +118,7 @@ BUFFER EQU 0xA100
     commands.forEach((command, i) => {
       cpuProbes[syms[`PROBE_${i}`]] = ctx => {
         const s = ctx.state;
-        const result = { a: s.a, iff1: s.iff1, iff2: s.iff2, de: s.d * 256 + s.e, ix: s.ix, data: Buffer.from(Array.from({ length: Math.min(s.d * 256 + s.e, 2048) }, (_, j) => ctx.read(syms.BUFFER + j))) };
+        const result = { a: s.a, iff1: s.iff1, iff2: s.iff2, de: s.d * 256 + s.e, ix: s.ix, data: Buffer.from(Array.from({ length: Math.min(s.d * 256 + s.e, 4096) }, (_, j) => ctx.read(syms.BUFFER + j))) };
         results.push(result);
         events.push({ label: `ABI ${command.fn} #${i}`, ms: ctx.logicalMs, a: result.a, de: result.de, ix: result.ix });
         command.after?.({ ...ctx, dll, dllBase, symbols: syms }, result);
@@ -112,7 +126,7 @@ BUFFER EQU 0xA100
     });
     const r = runExe(path.join(tmp, 'probe.EXE'), '', { ...scenario, cpuProbes });
     if (process.env.UNET_TRACE) fs.appendFileSync(process.env.UNET_TRACE, JSON.stringify({ dllWindow, events, results, transmittedFrames: r.transmittedFrames }) + '\n');
-    return { ...r, events, results, symbols: syms };
+    return { ...r, events, results, symbols: syms, labelCounts };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
-module.exports = { probe, BIGPAY_LEN };
+module.exports = { probe, BIGPAY_LEN, WIDEPAY_LEN };
