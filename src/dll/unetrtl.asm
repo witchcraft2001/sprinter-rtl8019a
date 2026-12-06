@@ -935,8 +935,11 @@ RECV_IMPL
 	LD	A,NERR_HW
 	JR	.zero_return
 .open_window_fail
+	; COPY_PENDING_ARG has already taken the queued bytes out of the
+	; queue: return them even though the window update failed.  The
+	; DIRTY mark stays, so the next RECV retries that update.
 	CALL	CAPTURE_AND_CLOSE
-	JR	.hw
+	JR	.drain_ack_failed
 
 .return_drain
 	CALL	FLUSH_RECV_ACK
@@ -2278,7 +2281,40 @@ HANDLE_FOREIGN_FRAME
 	LD	A,(FOREIGN_ORIG)
 	CALL	SELECT_CHANNEL
 .not_ours
+	CALL	SYN_REMEMBER
 	OR	A
+	RET
+
+; The caller is about to drop a frame no channel takes.  A SYN for the
+; armed listener's port that comes while the listener is busy (an accepted
+; connection, a handshake in progress, a blocking call on the other
+; channel) is kept, and LISTEN_POLL answers it as soon as the listener is
+; free.  Dropped, it would cost the client a SYN retransmission: a second.
+; The latest such SYN wins.  The selected context's peer MSS is put back.
+; Trashes A, BC, DE, HL.
+SYN_REMEMBER
+	LD	A,(LISTEN_CH)
+	INC	A
+	RET	Z				; no listener
+	LD	DE,(LISTEN_PORT)
+	CALL	@TCP.IS_TCP_SYN_TO_PORT
+	RET	NC
+	LD	HL,@MAIN.RX_BUF + 6		; source MAC
+	LD	DE,SYN_MAC
+	LD	BC,6
+	LDIR
+	LD	HL,@MAIN.RX_BUF + 14 + 12	; addresses, ports, sequence
+	LD	C,16
+	LDIR					; DE runs on into SYN_TUPLE
+	LD	HL,(TCP_PEER_MSS)
+	PUSH	HL
+	CALL	@TCP.PARSE_PEER_MSS
+	LD	HL,(TCP_PEER_MSS)
+	LD	(SYN_MSS),HL
+	POP	HL
+	LD	(TCP_PEER_MSS),HL
+	LD	A,1
+	LD	(SYN_SLOT),A
 	RET
 
 ; A blocking TCP operation cannot ask its caller to drain another channel.
@@ -2297,6 +2333,7 @@ RESET_CHANNEL_STATE
 	XOR	A
 	LD	(CH_STATE),A
 	LD	(CH_STATE+1),A
+	LD	(SYN_SLOT),A			; a SYN from before NETINIT
 	LD	HL,TCP_STATE
 	LD	(HL),A
 	LD	DE,TCP_STATE+1
@@ -3061,6 +3098,17 @@ APEND_LEN	DW 0
 LISTEN_CH	DB 0xFF
 LISTEN_PORT	DW 0
 LISTEN_ACCEPTED	DB 0
+	; One SYN for the listener that came while it could not take it
+	; (SYN_REMEMBER): the source MAC, then the IPv4 addresses, ports and
+	; sequence number exactly as in the frame, then the MSS option.
+	; SYN_MAC and SYN_TUPLE are copied with one running pointer.
+	; SYN_RCVD_AGE counts LISTEN_POLL calls and 1 ms ticks since the
+	; last SYN+ACK, so it tells how long a handshake has gone unanswered.
+SYN_SLOT	DB 0			; 1 = SYN_MAC..SYN_MSS hold a SYN
+SYN_MAC		DS 6, 0
+SYN_TUPLE	DS 16, 0
+SYN_MSS		DW 0
+SYN_RCVD_AGE	DW 0
 JOB_FAIL	DB 0			; FAIL_* of the last resolver/PING job
 QUEUE_CH	EQU ARG_A
 	; Queueing can run inside F_SEND.

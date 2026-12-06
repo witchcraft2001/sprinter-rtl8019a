@@ -1583,9 +1583,15 @@ GEN_ISN
 ; (SYN set, ACK/RST/FIN clear) addressed to TCP_LOCAL_PORT.  Unlike
 ; IS_TCP_FROM_PEER this does not check the source tuple -- ST_LISTEN
 ; has no peer yet; this segment is what establishes one.
-;   Out: CF=1 if match; CF=0 otherwise.
+; IS_TCP_SYN_TO_PORT: the same for the port in DE (D high, E low).
+;   Out: CF=1 if match; CF=0 otherwise.  Trashes A, DE.
 ; ------------------------------------------------------
 IS_TCP_SYN_TO_LPORT
+	LD	A,(TCP_LOCAL_PORT_HI)
+	LD	D,A
+	LD	A,(TCP_LOCAL_PORT_LO)
+	LD	E,A
+IS_TCP_SYN_TO_PORT
 	LD	A,(@MAIN.RX_BUF + 12)
 	CP	HIGH ETH_TYPE_IPV4
 	JR	NZ,.NO
@@ -1599,12 +1605,10 @@ IS_TCP_SYN_TO_LPORT
 	CP	IP_PROTO_TCP
 	JR	NZ,.NO
 	LD	A,(@MAIN.RX_BUF + 14 + IP_HDR_LEN + 2)		; dst port
-	LD	HL,TCP_LOCAL_PORT_HI
-	CP	(HL)
+	CP	D
 	JR	NZ,.NO
 	LD	A,(@MAIN.RX_BUF + 14 + IP_HDR_LEN + 3)
-	INC	HL
-	CP	(HL)
+	CP	E
 	JR	NZ,.NO
 	LD	A,(@MAIN.RX_BUF + 14 + IP_HDR_LEN + 13)	; flags
 	AND	(TF_RST | TF_SYN | TF_ACK | TF_FIN)
@@ -1663,8 +1667,54 @@ LISTEN_INIT
 ; Requires USE_TCP_MULTICHAN (PEEK_PACKET/COMMIT_PACKET/
 ; HANDLE_FOREIGN_FRAME) -- always true, UNETRTL.DLL is the only
 ; definer of USE_TCP_LISTEN and always sets both.
+;
+; One listener has room for one handshake.  A SYN from another client
+; that comes meanwhile, or while the listener serves an accepted
+; connection, is kept in UNET's SYN slot (SYN_REMEMBER) instead of
+; costing that client a one-second SYN retransmission: LISTEN_POLL
+; answers it first thing once it is back in ST_LISTEN, ahead of the
+; ring, where only later frames can be.  A handshake gives way to
+; another client only after SYN_RCVD_AGE says it has gone unanswered for
+; about a second -- a lost final ACK or RST, or a client that left --
+; never sooner: a younger one belongs to a client that is still
+; completing it, and giving its slot away would leave that client
+; sending a request nobody answers.
 ; ------------------------------------------------------
+SYN_RCVD_STALE_HI	EQU 4		; SYN_RCVD_AGE >= 0x0400: about 1 s
 LISTEN_POLL
+	CALL	.AGE			; a zero-tick poll still counts once
+	LD	A,(@UNET.SYN_SLOT)
+	OR	A
+	JR	Z,.LP
+	LD	A,(TCP_STATE)
+	CP	ST_LISTEN
+	JR	Z,.REPLAY
+	LD	A,(@UNET.SYN_RCVD_AGE + 1)
+	CP	SYN_RCVD_STALE_HI
+	JR	C,.LP
+.REPLAY
+	XOR	A
+	LD	(@UNET.SYN_SLOT),A
+	; LISTEN may have been armed on another port since.
+	LD	HL,TCP_LOCAL_PORT_HI
+	LD	A,(@UNET.SYN_TUPLE + 10)
+	CP	(HL)
+	JR	NZ,.LP
+	INC	HL
+	LD	A,(@UNET.SYN_TUPLE + 11)
+	CP	(HL)
+	JR	NZ,.LP
+	; Put the fields .SYN_FIELDS reads back where a received SYN has them.
+	LD	HL,@UNET.SYN_MAC
+	LD	DE,@MAIN.RX_BUF + 6
+	LD	BC,6
+	LDIR
+	LD	DE,@MAIN.RX_BUF + 14 + 12
+	LD	C,16
+	LDIR				; HL runs on into SYN_TUPLE
+	LD	HL,(@UNET.SYN_MSS)
+	LD	(TCP_PEER_MSS),HL
+	JR	.SYN_FIELDS
 .LP
 	CALL	@RTL.RING_HAS_PACKET
 	JR	NZ,.HAVE
@@ -1675,11 +1725,21 @@ LISTEN_POLL
 	LD	A,H
 	OR	L
 	JR	Z,.IDLE
+	CALL	.AGE
 	CALL	@MAIN.TICK_AND_CHECK_KEY
 	JP	C,.CANCEL
 	JR	.LP
 .IDLE
 	XOR	A
+	RET
+; Saturating SYN_RCVD_AGE + 1.  Trashes A, HL.
+.AGE
+	LD	HL,(@UNET.SYN_RCVD_AGE)
+	LD	A,H
+	CP	SYN_RCVD_STALE_HI
+	RET	NC
+	INC	HL
+	LD	(@UNET.SYN_RCVD_AGE),HL
 	RET
 .HAVE
 	LD	HL,@MAIN.RX_HDR
@@ -1699,6 +1759,7 @@ LISTEN_POLL
 .GOT_SYN
 	CALL	COMMIT_RX
 	CALL	PARSE_PEER_MSS
+.SYN_FIELDS
 	LD	HL,@MAIN.RX_BUF + 6			; Ethernet src MAC
 	LD	DE,TCP_REMOTE_MAC
 	LD	BC,6
@@ -1724,6 +1785,8 @@ LISTEN_POLL
 	LD	DE,TCP_SND_UNA
 	CALL	INC_SEQ32
 .SEND_SYNACK
+	LD	HL,0
+	LD	(@UNET.SYN_RCVD_AGE),HL
 	CALL	BUILD_SYN.SYNACK_ENTRY
 	CALL	XMIT_TX_BUF
 	JR	C,.SYNACK_FAIL
@@ -1739,6 +1802,17 @@ LISTEN_POLL
 	; any other non-ACK segment is dropped. --
 	CALL	IS_TCP_FROM_PEER
 	JR	C,.PEER_SEG
+	; Another client's SYN takes over only a stale handshake; otherwise
+	; .HANDLE_FOREIGN keeps it in the SYN slot.
+	LD	A,(@UNET.SYN_RCVD_AGE + 1)
+	CP	SYN_RCVD_STALE_HI
+	JR	C,.OTHER
+	CALL	IS_TCP_SYN_TO_LPORT
+	JR	NC,.OTHER
+	XOR	A
+	LD	(@UNET.SYN_SLOT),A	; it may hold an older copy of this SYN
+	JP	.GOT_SYN
+.OTHER
 	CALL	.HANDLE_FOREIGN
 	RET	C
 	JP	.TICK

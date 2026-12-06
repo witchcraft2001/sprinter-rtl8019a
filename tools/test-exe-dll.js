@@ -1333,6 +1333,134 @@ for (const dllWindow of [1, 2]) {
   }
 }
 
+// ---------------------------------------------------------------------
+// 0.4.10 listener: a SYN that comes while the listener cannot take it is
+// remembered and answered once it can; a handshake gives way to another
+// client only after about a second without an answer.
+// ---------------------------------------------------------------------
+const listenHost = (name, port, extra = {}) => ({ name, clientMac: Buffer.from('028019112233', 'hex'),
+  clientIp: Buffer.from([192, 168, 7, 2]), clientPort: 9000, serverMac: Buffer.from('aabbccddee01', 'hex'),
+  serverIp: Buffer.from([192, 168, 7, 1]), serverPort: port, serverSeq: (0x30000000 + port * 0x10000) >>> 0,
+  clientNext: 0, synAcks: [], segs: [], got: [], finAt: null, ...extra });
+const synOf = (h, mss = 1460) => buildTcpSegment(h, { flags: 2, seq: h.serverSeq, ack: 0, window: 8000, mss });
+// Each host answers SYN+ACK with its final ACK (and request, if any) unless
+// silent, ACKs data, and answers the DLL's FIN with FIN+ACK.  onSynAck and
+// onData can put another host's SYN on the wire ahead of that answer.  The hosts never
+// retransmit a SYN: whatever the DLL answers, it answers from memory.
+function listenHosts(...hosts) {
+  return card => {
+    card.onTransmit = frame => {
+      const seg = parseTcpSegment(frame);
+      if (!seg) { respond(frame, card, { responders: { arp: arpToServer } }); return; }
+      const h = hosts.find(x => x.serverPort === seg.dstPort);
+      if (!h) return;
+      const next = (h.serverSeq + 1 + (h.request ? h.request.length : 0)) >>> 0;
+      if (seg.flags === 18) {
+        h.synAcks.push({ ms: card.currentMs, ack: seg.ack });
+        if (h.onSynAck) h.onSynAck(card);
+        if (h.silent) return;
+        h.clientNext = (seg.seq + 1) >>> 0;
+        card.schedule(1, buildTcpSegment(h, { flags: h.request ? 24 : 16, seq: (h.serverSeq + 1) >>> 0,
+          ack: h.clientNext, payload: h.request || [], window: 8000 }));
+      } else if (seg.payload.length || (seg.flags & 1)) {
+        if (seg.payload.length) {
+          h.segs.push(seg.payload.length);
+          h.got.push(Buffer.from(seg.payload));
+          if (h.onData) h.onData(card);
+        }
+        h.clientNext = (seg.seq + seg.payload.length + (seg.flags & 1)) >>> 0;
+        if (seg.flags & 1) h.finAt = card.currentMs;
+        card.schedule(1, buildTcpSegment(h, { flags: (seg.flags & 1) ? 17 : 16, seq: next, ack: h.clientNext, window: 8000 }));
+      }
+    };
+  };
+}
+const listenOn = (port, ...syns) => ({ fn: 18, de: port, after: ({ card }) => syns.forEach(s => card.schedule(1, s)) });
+const wideTo = { fn: 6, de: 'WIDEPAY', ix: WIDEPAY_LEN };
+const wideOf = r => Buffer.from(Array.from({ length: WIDEPAY_LEN }, (_, i) => {
+  const a = r.symbols.WIDEPAY + i; return (a + (a >> 8)) & 255; }));
+{ // A SYN that arrives while the server sends its reply is answered as soon
+  // as CLOSE rearms the listener, not after the client's SYN retransmission.
+  // The remembered SYN keeps its own MSS and leaves the live connection's.
+  const a = listenHost('A', 50001, { request: Buffer.from('GET /a') });
+  const b = listenHost('B', 50002, { request: Buffer.from('GET /b') });
+  a.onData = card => { if (!a.got[1]) card.schedule(1, synOf(b, 100)); };
+  const r = probe([init, listenOn(9000, synOf(a, 1460)), recv(), wideTo, close(0), recv(), wideTo, close(0), { fn: 19 }],
+    dllScenario(), listenHosts(a, b));
+  assert.strictEqual(r.results[2].a, 0);
+  assert.deepStrictEqual(r.results[2].data.subarray(0, 6), a.request);
+  assert.strictEqual(r.results[3].de, WIDEPAY_LEN);
+  assert.ok(Math.min(...a.segs) > 100, 'B\'s SYN changed A\'s MSS');
+  assert.strictEqual(b.synAcks.length, 1, 'the SYN that came during SEND was dropped');
+  assert.ok(b.synAcks[0].ms >= a.finAt, 'B was answered before A closed');
+  assert.strictEqual(b.synAcks[0].ack, (b.serverSeq + 1) >>> 0);
+  assert.strictEqual(r.results[5].a, 0);
+  assert.deepStrictEqual(r.results[5].data.subarray(0, 6), b.request);
+  assert.strictEqual(r.results[6].de, WIDEPAY_LEN);
+  assert.ok(Math.max(...b.segs) <= 100, 'B\'s remembered MSS was lost');
+  assert.deepStrictEqual(Buffer.concat(a.got), wideOf(r));
+  assert.deepStrictEqual(Buffer.concat(b.got), wideOf(r));
+  checkProbe(r);
+}
+{ // Two SYNs at once: the first handshake is completed and served, the
+  // second client is answered after it.  Taking the listener away from the
+  // first one would leave its request unanswered.
+  const a = listenHost('A', 50011, { request: Buffer.from('GET /a') });
+  const b = listenHost('B', 50012, { request: Buffer.from('GET /b') });
+  const r = probe([init, listenOn(9000, synOf(a), synOf(b)), recv(), send(), close(0), recv(), send(), close(0), { fn: 19 }],
+    dllScenario(), listenHosts(a, b));
+  assert.deepStrictEqual(r.results[2].data.subarray(0, 6), a.request);
+  assert.deepStrictEqual(Buffer.concat(a.got).toString(), 'request');
+  assert.strictEqual(a.synAcks.length, 1);
+  assert.strictEqual(b.synAcks.length, 1);
+  assert.ok(b.synAcks[0].ms >= a.finAt, 'B took over A\'s live handshake');
+  assert.deepStrictEqual(r.results[5].data.subarray(0, 6), b.request);
+  assert.deepStrictEqual(Buffer.concat(b.got).toString(), 'request');
+  checkProbe(r);
+}
+{ // A client that never completes its handshake holds the listener for about
+  // a second; then the other client's remembered SYN is answered.
+  const a = listenHost('A', 50021, { silent: true });
+  const b = listenHost('B', 50022);
+  const poll = { fn: 7, de: 'BUFFER', ix: 1513, iy: 50 };
+  const listen = { fn: 18, de: 9000, after: ({ card }) => {
+    card.schedule(1, synOf(a));
+    card.scheduleCallback(100, () => card.schedule(0, synOf(b)));
+  } };
+  const r = probe([init, listen, ...Array(40).fill(poll), { fn: 9 }, close(0), { fn: 19 }], dllScenario(), listenHosts(a, b));
+  assert.strictEqual(a.synAcks.length, 1);
+  assert.strictEqual(b.synAcks.length, 1, 'the stale handshake never gave way');
+  const waited = b.synAcks[0].ms - a.synAcks[0].ms;
+  assert.ok(waited >= 1000 && waited < 1100, `B answered ${waited} ms after A`);
+  assert.strictEqual(r.results[42].de & 0x0A, 0x0A, 'B not accepted');
+  checkProbe(r);
+}
+{ // A remembered SYN belongs to its port: after UNLISTEN and LISTEN on
+  // another port it is not answered.
+  const a = listenHost('A', 50031, { request: Buffer.from('GET /a') });
+  const b = listenHost('B', 50032);
+  a.onSynAck = card => card.schedule(1, synOf(b));
+  const r = probe([init, listenOn(9000, synOf(a)), recv(), send(), { fn: 19 }, close(0), { fn: 18, de: 9001 }, recv(), { fn: 19 }],
+    dllScenario(), listenHosts(a, b));
+  assert.deepStrictEqual(Buffer.concat(a.got).toString(), 'request');
+  assert.strictEqual(r.results[6].a, 0);
+  assert.strictEqual(b.synAcks.length, 0, 'a SYN for port 9000 was answered on 9001');
+  checkProbe(r);
+}
+{ // A RECV returns the queued tail it has taken even when the window update
+  // it then sends fails on the card; that update is retried by the next RECV.
+  const a = listenHost('A', 50041, { request: Buffer.from(payload.subarray(0, 536)) });
+  const r = probe([init, listenOn(9000, synOf(a)),
+    { ...recv(78), after: ({ card }) => { card.scenario.txError = { attempts: [card.txAttempts + 1] }; } },
+    recv(2144), recv(2144), close(0), { fn: 19 }], dllScenario(), listenHosts(a));
+  assert.strictEqual(r.results[2].a, 0);
+  assert.deepStrictEqual(r.results[2].data.subarray(0, 78), payload.subarray(0, 78));
+  assert.strictEqual(r.results[3].a, 0, 'the failed window update discarded the queued bytes');
+  assert.strictEqual(r.results[3].de, 536 - 78);
+  assert.deepStrictEqual(r.results[3].data.subarray(0, 458), payload.subarray(78, 536));
+  checkProbe(r);
+}
+
 for (const dllWindow of [1, 2]) {
   // Several fully ACKed chunks must spend the same public-call slice too.
   const r = probe([init, connect(), sendslice(50), { fn: 6, de: 'BIGPAY', ix: 1200, untilSettled: true }, close(0)],

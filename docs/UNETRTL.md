@@ -373,7 +373,10 @@ new data. This advertises the capacity lent by that call's buffer after the
 previous call retracted it. Since 0.4.9 it goes out only when it advertises
 a wider window than the last ACK of the channel did: after an idle call it
 would repeat that ACK exactly, and BSD-derived stacks answer such a
-duplicate with a retransmission. For example, an empty 536-byte pending queue plus
+duplicate with a retransmission. When the card fails to send this ACK,
+a `RECV` that has already copied queued bytes returns them with
+`NERR_OK` and the next `RECV` sends the update again; before 0.4.10 it
+returned `NERR_HW` and the copied bytes were lost from the stream. For example, an empty 536-byte pending queue plus
 a 2048-byte caller buffer advertises 2584 bytes; a caller capacity of 2144
 bytes or more reaches the 2680-byte cap. The final cumulative ACK still
 excludes the caller buffer, so no peer data is acknowledged against storage that disappears
@@ -503,14 +506,27 @@ same `RECV` call that completes the handshake immediately re-enters
 the normal established-connection path and can return that segment's
 payload.
 
-Because progress only happens inside `RECV`, a SYN that arrives while
-the consumer is blocked in some other call (`SEND`, `CONNECT` on the
-other channel, `PING`, ...) is not dropped -- it is simply not
-answered until the next `RECV`, and the peer's own SYN retransmit
-timer covers the gap. A second SYN from a different peer while one
-handshake is already in progress is not queued (backlog is exactly 1)
-and is silently ignored; that peer's own retransmit brings it back
-once the first handshake resolves one way or the other.
+The listener holds one connection or one handshake at a time. A SYN for
+its port that comes while it cannot take it -- during the accepted
+connection's `SEND`, `RECV` or `CLOSE`, during another client's
+handshake, or during a blocking call on the other channel -- is
+remembered (since 0.4.10; one SYN, the latest wins) and answered by the
+first `RECV` on the listener once it is back in LISTEN, ahead of frames
+still waiting in the card. Before 0.4.10 such a SYN was dropped and the
+client sent it again only after its one-second retransmission timer: a
+browser that opens the next connection while the server is still
+closing the previous one paid that second on every request. A SYN that
+comes during `RESOLVE` or `PING` is still dropped.
+
+A handshake keeps the listener until the client completes it, resets it,
+or leaves it unanswered for about a second (1024 listener polls and 1 ms
+ticks since the last SYN+ACK). Then a remembered or newly arriving SYN
+of another client takes over. A younger handshake is never replaced:
+its client is completing it, and taking the listener away would leave
+that client sending a request nobody answers, because the DLL sends no
+RST for segments of connections it does not know. Before 0.4.10 a
+handshake that was never completed held the listener for good, and
+`STATUS` kept reporting `UNET_ST_LISTEN` throughout.
 
 `UNLISTEN` (`A`=the currently listening channel) stops the server. If
 no peer has been accepted yet, this simply closes the socket. If a
